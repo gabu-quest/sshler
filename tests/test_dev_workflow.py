@@ -2,7 +2,7 @@
 
 ``serve_dev`` runs against a ``tmp_path`` project layout, never the repo tree.
 Only the two process boundaries are replaced: the Vite subprocess starter and
-``uvicorn.run``. Everything between them (origin merging, the reload payload,
+``server._run``. Everything between them (origin merging, the reload payload,
 signal handling, cleanup) is the real code.
 
 The tests do not measure "auto-reload within a reasonable time": uvicorn owns
@@ -86,19 +86,23 @@ class TestServeDev:
         the cwd, here ``dev_project``, so backend edits never reload).
         """
         assert Path.cwd() != Path(sshler.__file__).resolve().parent
-        with patch("sshler.cli.server.uvicorn.run") as run:
+        with patch("sshler.cli.server._run") as run:
             serve_dev(port=8123, token="dev-token", open_browser=False)
 
-        run.assert_called_once_with(
+        assert run.call_count == 1
+        config = run.call_args.args[0]
+        assert (config.app, config.host, config.port) == (
             "sshler.cli.server:_reload_app",
-            host="127.0.0.1",
-            port=8123,
-            reload=True,
-            log_level="info",
-            factory=True,
-            reload_dirs=[str(Path(sshler.__file__).resolve().parent)],
-            loop="asyncio",
+            "127.0.0.1",
+            8123,
         )
+        assert (config.reload, config.factory, config.log_level, config.loop) == (
+            True,
+            True,
+            "info",
+            "asyncio",
+        )
+        assert config.reload_dirs == [Path(sshler.__file__).resolve().parent]
         # uvicorn would now import the factory in its reloader child; do the same.
         client = TestClient(server._reload_app())
         headers = {"X-SSHLER-TOKEN": "dev-token"}
@@ -121,7 +125,7 @@ class TestServeDev:
         Mutations killed: user origins dropped, Vite origins omitted, Vite origins
         placed before the user's.
         """
-        with patch("sshler.cli.server.uvicorn.run"):
+        with patch("sshler.cli.server._run"):
             serve_dev(port=9001, allow_origins=user_origins, open_browser=False)
 
         origins = json.loads(server.os.environ[server._RELOAD_ENV_KEY])["allow_origins"]
@@ -141,7 +145,7 @@ class TestServeDev:
         Mutations killed: wrong frontend dir, cleanup missing from ``finally``.
         """
         vite.wait.return_value = None
-        with patch("sshler.cli.server.uvicorn.run", side_effect=KeyboardInterrupt()):
+        with patch("sshler.cli.server._run", side_effect=KeyboardInterrupt()):
             serve_dev(open_browser=False)
 
         vite.starter.assert_called_once_with(dev_project / "frontend")
@@ -156,7 +160,7 @@ class TestServeDev:
         empty.mkdir()
         monkeypatch.chdir(empty)
         with patch("sshler.cli.server._start_vite_dev_server") as starter:
-            with patch("sshler.cli.server.uvicorn.run") as run:
+            with patch("sshler.cli.server._run") as run:
                 with pytest.raises(SystemExit) as excinfo:
                     serve_dev(open_browser=False)
 
@@ -171,7 +175,7 @@ class TestServeDev:
         """
         with (
             patch("sshler.cli.server._start_vite_dev_server", side_effect=RuntimeError("no pnpm")),
-            patch("sshler.cli.server.uvicorn.run") as run,
+            patch("sshler.cli.server._run") as run,
         ):
             with pytest.raises(SystemExit) as excinfo:
                 serve_dev(open_browser=False)
@@ -187,7 +191,7 @@ class TestServeDev:
         non-zero exit.
         """
         vite.wait.return_value = None
-        with patch("sshler.cli.server.uvicorn.run"):
+        with patch("sshler.cli.server._run"):
             serve_dev(open_browser=False)
         vite.terminate.reset_mock()  # the normal ``finally`` cleanup already ran once
 
@@ -207,12 +211,12 @@ class TestEventLoop:
         child of every subprocess it starts (see ``_EVENT_LOOP``). The reloading server's
         call is pinned whole in ``test_reload_app_factory_trusts_vite_origins``.
         """
-        with patch("sshler.cli.server.uvicorn.run") as run:
+        with patch("sshler.cli.server._run") as run:
             server.serve(port=8124, token="plain-token", open_browser=False, serve_artifacts=False)
 
         assert run.call_count == 1
-        assert run.call_args.kwargs["loop"] == "asyncio"
-        assert run.call_args.kwargs["reload"] is False
+        assert run.call_args.args[0].loop == "asyncio"
+        assert run.call_args.args[0].reload is False
 
 
 class TestViteAndCleanup:
