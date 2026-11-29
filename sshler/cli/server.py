@@ -81,15 +81,20 @@ class _ClaimingServer(uvicorn.Server):
 def _run(config: uvicorn.Config, claim: Callable[[], None]) -> None:
     """Serve ``config`` until it stops, calling ``claim`` once the port is held; a port
     that cannot be taken exits with uvicorn's ``STARTUP_FAILURE`` before ``claim``."""
-    if config.reload:
-        # The reloader binds the port here (it exits with a start-up failure when the
-        # port is taken) and hands the socket to each server child it starts.
-        sock = config.bind_socket()
-        claim()
-        ChangeReload(config, target=uvicorn.Server(config).run, sockets=[sock]).run()
-        return
     server = _ClaimingServer(config, claim)
-    server.run()
+    try:
+        if config.reload:
+            # The reloader binds the port here (it exits with a start-up failure when the
+            # port is taken) and hands the socket to each server child it starts.
+            sock = config.bind_socket()
+            claim()
+            ChangeReload(config, target=uvicorn.Server(config).run, sockets=[sock]).run()
+            return
+        server.run()
+    except KeyboardInterrupt:
+        # uvicorn shuts down on Ctrl+C, then raises SIGINT again for its caller; a stop
+        # asked for is not an error (as in ``uvicorn.run``).
+        return
     if not server.started:
         sys.exit(STARTUP_FAILURE)
 
@@ -478,8 +483,8 @@ def serve(
         files and then remove the pid file on its way out."""
         nonlocal claimed
         _write_pid()
-        runtime_token._write_runtime_token(csrf_token)
         claimed = True
+        runtime_token._write_runtime_token(csrf_token)
         print(f"[sshler] listening on {application_url}")
         print(f"[sshler] X-SSHLER-TOKEN={settings.csrf_token}")
         if basic_auth:

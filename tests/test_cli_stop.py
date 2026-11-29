@@ -263,3 +263,29 @@ def test_a_serve_that_takes_the_port_writes_its_pid_and_token_and_removes_the_pi
     serving.join(20)
     assert not serving.is_alive()
     assert not pid_file.exists()
+
+
+def test_ctrl_c_stops_a_running_serve_quietly_and_removes_its_pid_file(pid_file):
+    """Ctrl+C ends ``serve`` with no traceback, as ``uvicorn.run`` did: uvicorn shuts the
+    server down, then raises SIGINT again for the caller."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    def press_ctrl_c_once_serving() -> None:
+        deadline = time.monotonic() + 20
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal.raise_signal(signal.SIGINT)
+
+    presser = threading.Thread(target=press_ctrl_c_once_serving)
+    presser.start()
+    try:
+        result = server.serve(
+            port=port, open_browser=False, serve_artifacts=False, log_level="critical"
+        )
+    finally:
+        presser.join(20)
+
+    assert result is None
+    assert not pid_file.exists()
