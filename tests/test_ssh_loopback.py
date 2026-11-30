@@ -302,11 +302,19 @@ async def test_connects_through_an_ssh_config_with_apostrophes_in_its_comments(
 
 
 @pytest.mark.asyncio
-async def test_a_config_asyncssh_refuses_is_an_ssh_error_naming_the_file(
-    loopback: LoopbackServer, tmp_path: Path
+@pytest.mark.parametrize(
+    "content,cause,names_the_line",
+    [
+        (b'Host 127.0.0.1\n    HostName "unclosed\n', asyncssh.ConfigParseError, True),
+        (b"Host 127.0.0.1\n    HostName 127.0.0.1 # \xff\n", UnicodeDecodeError, False),
+    ],
+    ids=["open-quote", "not-text"],
+)
+async def test_a_config_asyncssh_cannot_load_is_an_ssh_error(
+    loopback: LoopbackServer, tmp_path: Path, content, cause, names_the_line
 ):
     config = tmp_path / "config"
-    config.write_text('Host 127.0.0.1\n    HostName "unclosed\n')
+    config.write_bytes(content)
 
     with pytest.raises(SSHError) as raised:
         await connect(
@@ -319,7 +327,8 @@ async def test_a_config_asyncssh_refuses_is_an_ssh_error_naming_the_file(
             allow_alias=False,
         )
 
-    assert str(raised.value) == f"{config} line 2: Invalid quotes"
+    assert type(raised.value.__cause__) is cause
+    assert str(raised.value).startswith(f"{config} line 2: ") is names_the_line
 
 
 # --- what this server does on an existing name (the existing-name rule rests on it) ---

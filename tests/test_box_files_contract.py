@@ -1936,8 +1936,9 @@ def _get(counted: Counted, route: str, **params: str):
 @REMOTE_SERVER
 def test_a_remote_upload_that_cannot_connect_is_not_answered_as_a_bad_name(counted, monkeypatch):
     """The upload route's 400 is for a name the local box refuses. A remote box whose
-    connection fails with a ``ValueError`` (not a name's fault) is a fault nobody named:
-    a 500 ``internal`` that names the type and the text."""
+    connection fails with a ``ValueError`` (not a name's fault; asyncssh raises one for a
+    config or a host name it cannot use) is a connection that could not be made: ``connect``
+    raises SSHError, answered 502 ``unreachable`` with asyncssh's text."""
 
     async def refuse(*args: object, **kwargs: object) -> None:
         raise ValueError("host name cannot be encoded")
@@ -1950,8 +1951,8 @@ def test_a_remote_upload_that_cannot_connect_is_not_answered_as_a_bad_name(count
         headers=HEADERS,
     )
     assert (resp.status_code, resp.json()) == (
-        500,
-        {"detail": "ValueError: host name cannot be encoded", "reason": "internal"},
+        502,
+        {"detail": "host name cannot be encoded", "reason": "unreachable"},
     )
     assert not (counted.root / "home" / "n.txt").exists()
 

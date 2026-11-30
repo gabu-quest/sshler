@@ -122,8 +122,9 @@ async def connect(
         )
     except TimeoutError as exc:
         raise SSHError(f"Connection to {connect_host}:{connect_port} timed out after 10s") from exc
-    except (OSError, asyncssh.Error, asyncssh.ConfigParseError) as exc:
-        # ConfigParseError is a ValueError, not an asyncssh.Error: a config asyncssh refuses.
+    except (OSError, asyncssh.Error, ValueError) as exc:
+        # asyncssh raises ValueError for a config it cannot load: ConfigParseError, a file
+        # that is not text, a bad ProxyJump port. None of them is an asyncssh.Error.
         raise SSHError(str(exc)) from exc
     return connection
 
