@@ -10,6 +10,47 @@ SSH_CONFIG_ENV = "SSHLER_SSH_CONFIG"
 DEFAULT_SSH_CONFIG = Path.home() / ".ssh" / "config"
 
 
+def strip_comment(line: str) -> str:
+    """The line without its comment, by OpenSSH's rule (``argv_split`` in misc.c).
+
+    A ``#`` that starts a word ends the line; a ``#`` inside a word (``Host a#b``)
+    or inside quotes is kept. Words are split on spaces and tabs, and the keyword
+    also ends at its first ``=`` (``Port=22``). Inside quotes a backslash escapes
+    a quote or a backslash; outside, it also escapes a space.
+    """
+    quote = ""
+    word_start = True
+    words = 0
+    separator_seen = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote:
+            if char == "\\" and line[index + 1 : index + 2] in ("'", '"', "\\"):
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char in " \t":
+            word_start = True
+        elif char == "#" and word_start:
+            return line[:index].rstrip()
+        elif char == "=" and words == 1 and not separator_seen:
+            separator_seen = True  # one "=" between the keyword and its value (strdelim)
+            word_start = True
+        else:
+            if word_start:
+                words += 1
+                word_start = False
+            if char == "\\" and line[index + 1 : index + 2] in ("'", '"', "\\", " "):
+                index += 2
+                continue
+            if char in ("'", '"'):
+                quote = char
+        index += 1
+    return line.rstrip()
+
+
 @dataclass
 class HostConfig:
     """Subset of SSH host configuration important to sshler."""
@@ -67,14 +108,9 @@ def _parse_file(path: Path, *, seen: set[Path]) -> dict[str, HostConfig]:
 
     with path.open("r", encoding="utf-8") as file_pointer:
         for line in file_pointer:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
+            stripped = strip_comment(line).strip()
+            if not stripped:
                 continue
-            if "#" in stripped:
-                before, _, _ = stripped.partition("#")
-                stripped = before.strip()
-                if not stripped:
-                    continue
 
             try:
                 tokens = shlex.split(stripped, comments=False, posix=True)
