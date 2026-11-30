@@ -251,16 +251,24 @@ def test_a_serve_that_takes_the_port_writes_its_pid_and_token_and_removes_the_pi
             "log_level": "critical",
             "token": "token-of-this-server",
         },
+        daemon=True,  # a failed assertion must not leave a server holding the test run open
     )
     serving.start()
-    deadline = time.monotonic() + 20
-    while not pid_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+    try:
+        # The claim writes the pid file, then the token: wait for the last of the two.
+        deadline = time.monotonic() + 20
+        while (
+            runtime_token._read_runtime_token() != "token-of-this-server"
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
 
-    assert pid_file.read_text() == str(os.getpid())
-    assert runtime_token._read_runtime_token() == "token-of-this-server"
-    started[0].should_exit = True
-    serving.join(20)
+        assert pid_file.read_text() == str(os.getpid())
+        assert runtime_token._read_runtime_token() == "token-of-this-server"
+    finally:
+        if started:
+            started[0].should_exit = True
+        serving.join(20)
     assert not serving.is_alive()
     assert not pid_file.exists()
 
