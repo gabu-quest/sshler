@@ -213,7 +213,6 @@ export const en: Record<string, string> = {
   "claudeSessions.opened": "Resumed into {name}",
   "claudeSessions.already_open": "Already open in {dir} — switched to it",
   "claudeSessions.last_active": "active {time}",
-  "claudeSessions.load_error": "Couldn't load Claude sessions: {reason}",
   "claudeSessions.command.global_label": "Resume command",
   "claudeSessions.command.hint": "{id} is replaced with the session id.",
   "claudeSessions.command.reset": "Reset to default",
@@ -235,6 +234,8 @@ export const en: Record<string, string> = {
   "claudeSessions.resume_open": "Resume & open in the terminal",
   "claudeSessions.expand_all": "Expand all",
   "claudeSessions.collapse_all": "Collapse all",
+  "claudeSessions.box": "Box",
+  "claudeSessions.retry": "Retry",
 
   // Auth / Login
   "login.auth_required": "Authentication Required",

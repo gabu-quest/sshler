@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { errorText } from "@/api/apiError";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "@/i18n";
 
 import {
@@ -13,6 +13,7 @@ import {
   NInput,
   NModal,
   NPopover,
+  NSelect,
   NSpin,
   NTag,
   NTimeline,
@@ -39,21 +40,46 @@ import {
 
 import { openClaudeSession } from "@/api/http";
 import type { ClaudeSession } from "@/api/types";
+import { useClaudeBox } from "@/composables/useClaudeBox";
 import { isString, isStringArray, usePersistedRef } from "@/composables/usePersistedRef";
+import { useAppStore } from "@/stores/app";
 import { useBootstrapStore } from "@/stores/bootstrap";
+import { useBoxesStore } from "@/stores/boxes";
 import {
   DEFAULT_RESUME_TEMPLATE,
   useClaudeSessionsStore,
 } from "@/stores/claudeSessions";
 import { filesUrl, normalizeDir, openInBackgroundTab, terminalUrl } from "@/utils/dirLinks";
-import { getEmojiForString } from "@/utils/emoji-favicon";
+import { getEmojiForBox, getEmojiForString } from "@/utils/emoji-favicon";
 import { getColorForSession } from "@/utils/sessionName";
 
 const { t } = useI18n();
 const router = useRouter();
+const route = useRoute();
 const message = useMessage();
 const store = useClaudeSessionsStore();
 const bootstrapStore = useBootstrapStore();
+const appStore = useAppStore();
+const boxesStore = useBoxesStore();
+
+// The box this page reads: ?box=, else the rail's box, else the machine itself.
+const box = useClaudeBox();
+const boxOptions = computed(() => {
+  const options = boxesStore.items.map((item) => ({
+    label: `${getEmojiForBox(item.name)} ${item.name}`,
+    value: item.name,
+  }));
+  // A box the address names but the list lacks stays selectable, so the page can say what failed.
+  if (!options.some((o) => o.value === box.value)) {
+    options.unshift({ label: `${getEmojiForBox(box.value)} ${box.value}`, value: box.value });
+  }
+  return options;
+});
+
+function pickBox(name: string) {
+  if (name === box.value) return;
+  router.push({ query: { ...route.query, box: name } });
+}
 
 const token = computed(
   () => bootstrapStore.token || bootstrapStore.payload?.token || null,
@@ -178,8 +204,8 @@ const groups = computed<SessionGroup[]>(() => {
       folder: realFolders.has(key) ? normalizeDir(key) : null,
       label: baseName(key),
       // Match the directory emoji used across the app (favicon, favorites,
-      // command palette): keyed by `local:<path>`.
-      emoji: getEmojiForString(`local:${key}`),
+      // command palette): keyed by `<box>:<path>`.
+      emoji: getEmojiForString(`${box.value}:${key}`),
       color: getColorForSession(key),
       totalBytes: sessions.reduce((sum, s) => sum + s.size_bytes, 0),
       lastActive: sessions.reduce((max, s) => Math.max(max, s.last_active), 0),
@@ -234,10 +260,7 @@ function formatRelative(ts: number): string {
 }
 
 async function handleRefresh() {
-  await store.refresh(token.value);
-  if (store.error) {
-    message.error(t("claudeSessions.load_error", { reason: store.error }));
-  }
+  await store.refresh(token.value, box.value);
 }
 
 /**
@@ -252,6 +275,7 @@ async function handleResume(session: ClaudeSession, navigate = false) {
       session.id,
       token.value,
       store.templateFor(session.id),
+      box.value,
     );
     if (result.already_open) {
       message.info(t("claudeSessions.already_open", { dir: result.session_name }));
@@ -287,7 +311,21 @@ async function handleCopy(session: ClaudeSession) {
 
 const onFocus = () => handleRefresh();
 
+// Like Files and Terminal, the page tells the rail which box it is on.
+watch(
+  box,
+  (name) => {
+    appStore.activeBox = name;
+  },
+  { immediate: true },
+);
+// A new box reloads the list; no other box is contacted.
+watch(box, () => handleRefresh());
+
 onMounted(() => {
+  if (!boxesStore.items.length && !boxesStore.loading) {
+    void boxesStore.load(token.value);
+  }
   handleRefresh();
   window.addEventListener("focus", onFocus);
 });
@@ -305,6 +343,15 @@ onUnmounted(() => {
         <h1>{{ t("claudeSessions.title") }}</h1>
       </div>
       <div class="claude-view__meta">
+        <NSelect
+          :value="box"
+          size="small"
+          class="claude-view__box"
+          :options="boxOptions"
+          :placeholder="t('claudeSessions.box')"
+          data-testid="claude-box"
+          @update:value="pickBox"
+        />
         <span class="claude-view__count">
           {{ t(
             store.sessions.length === 1
@@ -394,6 +441,18 @@ onUnmounted(() => {
       <NSpin />
     </div>
 
+    <div v-else-if="store.error" class="claude-view__center claude-view__failure" data-testid="claude-failure">
+      <span class="claude-view__failure-text">{{ store.error }}</span>
+      <NButton
+        v-if="store.errorReason === 'unreachable'"
+        size="small"
+        data-testid="claude-retry"
+        @click="handleRefresh"
+      >
+        {{ t("claudeSessions.retry") }}
+      </NButton>
+    </div>
+
     <div v-else-if="isEmpty" class="claude-view__center">
       <NEmpty :description="t('claudeSessions.empty')">
         <template #extra>
@@ -426,21 +485,21 @@ onUnmounted(() => {
           <template #header-extra>
             <span v-if="group.folder" class="claude-group__links">
               <a
-                :href="terminalUrl('local', group.folder)"
+                :href="terminalUrl(box, group.folder)"
                 class="claude-group__btn claude-group__btn--accent"
                 :title="t('overview.terminal')"
                 :aria-label="t('overview.terminal')"
-                @click.stop="openInBackgroundTab($event, terminalUrl('local', group.folder))"
+                @click.stop="openInBackgroundTab($event, terminalUrl(box, group.folder))"
                 @keydown.stop
               >
                 <NIcon size="14"><PhTerminal weight="duotone" /></NIcon>
               </a>
               <a
-                :href="filesUrl('local', group.folder)"
+                :href="filesUrl(box, group.folder)"
                 class="claude-group__btn"
                 :title="t('overview.files')"
                 :aria-label="t('overview.files')"
-                @click.stop="openInBackgroundTab($event, filesUrl('local', group.folder))"
+                @click.stop="openInBackgroundTab($event, filesUrl(box, group.folder))"
                 @keydown.stop
               >
                 <NIcon size="14"><PhFolderOpen weight="duotone" /></NIcon>
@@ -657,6 +716,16 @@ onUnmounted(() => {
   align-items: center;
   gap: 12px;
   font-size: 13px;
+}
+.claude-view__box {
+  min-width: 160px;
+}
+.claude-view__failure {
+  align-items: center;
+  gap: 12px;
+}
+.claude-view__failure-text {
+  color: var(--n-error-color, #e88080);
 }
 .claude-view__count {
   opacity: 0.7;

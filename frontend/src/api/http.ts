@@ -838,10 +838,12 @@ export async function renameSession(
 
 export async function fetchClaudeSessions(
   token: string | null,
+  box?: string | null,
   limit?: number,
   sinceDays?: number,
 ): Promise<import("./types").ClaudeSession[]> {
   const params = new URLSearchParams();
+  if (box) params.set("box", box);
   if (limit != null) params.set("limit", String(limit));
   if (sinceDays != null) params.set("since_days", String(sinceDays));
   const qs = params.toString() ? `?${params.toString()}` : "";
@@ -855,18 +857,21 @@ export async function openClaudeSession(
   sessionId: string,
   token: string | null,
   commandTemplate?: string | null,
+  box?: string | null,
 ): Promise<import("./types").ClaudeOpenResult> {
   const hasTemplate = commandTemplate != null && commandTemplate.trim() !== "";
+  const body: Record<string, string> = {};
+  if (hasTemplate) body.command_template = commandTemplate as string;
+  if (box) body.box = box;
+  const hasBody = Object.keys(body).length > 0;
   return apiFetch<import("./types").ClaudeOpenResult>(
     `${API_BASE}/claude/sessions/${encodeURIComponent(sessionId)}/open`,
     {
       method: "POST",
-      headers: hasTemplate
+      headers: hasBody
         ? { ...buildHeaders(token), "Content-Type": "application/json" }
         : buildHeaders(token),
-      body: hasTemplate
-        ? JSON.stringify({ command_template: commandTemplate })
-        : undefined,
+      body: hasBody ? JSON.stringify(body) : undefined,
     },
   );
 }

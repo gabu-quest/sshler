@@ -441,7 +441,7 @@ export interface PingEvent {
   sent_at: number;
 }
 
-// Claude session dashboard — resumable Claude Code conversations on the local box.
+// Claude session dashboard — resumable Claude Code conversations on one box.
 export interface ClaudeSession {
   id: string; // session UUID
   cwd: string;

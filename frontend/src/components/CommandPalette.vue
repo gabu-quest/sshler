@@ -139,7 +139,7 @@ const actions = computed((): CommandAction[] => [
     icon: PhRobot,
     shortcut: "Alt+L",
     category: t('nav.navigation'),
-    action: () => router.push("/claude"),
+    action: () => router.push(appStore.activeBox ? { path: "/claude", query: { box: appStore.activeBox } } : "/claude"),
     keywords: ["ai", "sessions", "resume"],
   },
   {

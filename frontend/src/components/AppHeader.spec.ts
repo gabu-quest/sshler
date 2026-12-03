@@ -110,7 +110,7 @@ describe("AppHeader", () => {
       expect(hrefs(getByTestId("rail-tools-menu"), "a.rail-item")).toEqual([
         ["Commander", "/commander?box=local"],
         ["Boxes", "/boxes"],
-        ["Claude", "/claude"],
+        ["Claude", "/claude?box=local"],
         ["Diff", "/diff"],
         ["Progress", "/progress"],
         ["Artifacts", "/artifacts"],

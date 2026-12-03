@@ -213,7 +213,6 @@ export const ja: Record<string, string> = {
   "claudeSessions.opened": "{name} で再開しました",
   "claudeSessions.already_open": "{dir} で既に開いています — 切り替えました",
   "claudeSessions.last_active": "最終アクティブ {time}",
-  "claudeSessions.load_error": "Claude セッションを読み込めませんでした: {reason}",
   "claudeSessions.command.global_label": "再開コマンド",
   "claudeSessions.command.hint": "{id} はセッション ID に置き換えられます。",
   "claudeSessions.command.reset": "デフォルトに戻す",
@@ -235,6 +234,8 @@ export const ja: Record<string, string> = {
   "claudeSessions.resume_open": "再開してターミナルを開く",
   "claudeSessions.expand_all": "すべて展開",
   "claudeSessions.collapse_all": "すべて折りたたむ",
+  "claudeSessions.box": "ボックス",
+  "claudeSessions.retry": "再試行",
 
   // Auth / Login
   "login.auth_required": "認証が必要です",

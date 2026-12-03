@@ -1,4 +1,4 @@
-import { errorText } from "@/api/apiError";
+import { ApiError, errorText, type ApiErrorReason } from "@/api/apiError";
 import { ref } from "vue";
 
 import { defineStore } from "pinia";
@@ -32,7 +32,7 @@ function loadOverrides(): Record<string, string> {
 /**
  * Claude session dashboard store.
  *
- * Pull-based: the data source is the local filesystem (~/.claude transcripts),
+ * Pull-based: the data source is one box's ~/.claude transcripts,
  * so there's no WebSocket — the view loads on mount and refreshes on demand
  * (button + window focus). Deliberately simpler than the progress/ping stores.
  */
@@ -40,6 +40,7 @@ export const useClaudeSessionsStore = defineStore("claudeSessions", () => {
   const sessions = ref<ClaudeSession[]>([]);
   const loading = ref(false);
   const error = ref<string | null>(null);
+  const errorReason = ref<ApiErrorReason>(null);
   const loaded = ref(false);
 
   // Resume-command config (persisted to localStorage). Global default + per-session
@@ -83,14 +84,16 @@ export const useClaudeSessionsStore = defineStore("claudeSessions", () => {
     return id in resumeOverrides.value;
   }
 
-  async function load(token: string | null): Promise<void> {
+  async function load(token: string | null, box?: string | null): Promise<void> {
     loading.value = true;
     error.value = null;
+    errorReason.value = null;
     try {
-      sessions.value = await fetchClaudeSessions(token);
+      sessions.value = await fetchClaudeSessions(token, box);
       loaded.value = true;
     } catch (err) {
       error.value = errorText(err);
+      errorReason.value = err instanceof ApiError ? err.reason : null;
       sessions.value = [];
     } finally {
       loading.value = false;
@@ -98,14 +101,15 @@ export const useClaudeSessionsStore = defineStore("claudeSessions", () => {
   }
 
   /** Alias for an explicit user-triggered reload (same behavior as load). */
-  async function refresh(token: string | null): Promise<void> {
-    await load(token);
+  async function refresh(token: string | null, box?: string | null): Promise<void> {
+    await load(token, box);
   }
 
   return {
     sessions,
     loading,
     error,
+    errorReason,
     loaded,
     load,
     refresh,
