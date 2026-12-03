@@ -189,7 +189,7 @@ class APISessionUpdate(BaseModel):
 
 
 class APIClaudeSession(BaseModel):
-    """A resumable Claude Code session discovered on the local filesystem."""
+    """A resumable Claude Code session read from one box's transcripts."""
 
     id: str  # session UUID
     cwd: str
@@ -208,14 +208,16 @@ class APIClaudeOpenRequest(BaseModel):
 
     ``command_template`` is the command typed into the new tmux session, with
     ``{id}`` replaced by the (validated) session UUID. Defaults server-side to
-    ``claude --resume {id}`` when omitted.
+    ``claude --resume {id}`` when omitted. ``box`` is the box whose session it
+    is (and where it opens), the local box when omitted.
     """
 
     command_template: str | None = Field(default=None, max_length=500)
+    box: str = Field(default="local", min_length=1, max_length=255)
 
 
 class APIClaudeOpenResult(BaseModel):
-    """The local tmux session/window a Claude conversation was resumed into."""
+    """The tmux session/window, on ``box``, a Claude conversation was resumed into."""
 
     box: str
     session_name: str

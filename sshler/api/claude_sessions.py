@@ -1,11 +1,10 @@
 """Claude Code session dashboard endpoints.
 
-Lists resumable Claude sessions read from the local filesystem and resumes a
-chosen one (``claude --resume <uuid>``) into a new window inside the
-directory's ``ts`` tmux session, which the browser then attaches to via the
-normal ``/ws/term`` flow.
-
-Local-box only — the transcripts live on the same machine sshler runs on.
+Lists the resumable Claude sessions of one box (the local box by default, or any
+remote box with GNU find; ``sshler.claude_sessions`` reads them) and resumes a
+chosen one (``claude --resume <uuid>``) into a new window inside the directory's
+``ts`` tmux session on that box, which the browser then attaches to via the
+normal ``/ws/term`` flow. Only the box asked for is contacted.
 """
 
 from __future__ import annotations
@@ -15,24 +14,39 @@ import logging
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from .. import state
 from ..claude_sessions import (
+    ClaudeBoxUnreadableError,
+    ClaudeSessionInfo,
     get_claude_session,
+    get_remote_claude_session,
     is_valid_session_id,
     list_claude_sessions,
+    list_remote_claude_sessions,
 )
+from ..config import AppConfig, Box
 from ..tmux import (
     _configure_tmux_bindings,
     _run_local_tmux_command,
     discover_local_sessions,
     list_local_window_names,
     record_ts_history,
+    remote_ts_history_words,
+    tmux_session_setup_args,
     ts_session_name,
 )
+from .box_files import is_local
+from .box_runner import BoxRunner, box_runner
 from .dependencies import APIDependencies
-from .failure import REASON_INVALID, REASON_NOT_FOUND, REASON_UNREACHABLE, Failure
+from .failure import (
+    REASON_FAILED,
+    REASON_INVALID,
+    REASON_NOT_FOUND,
+    REASON_UNREACHABLE,
+    Failure,
+)
 from .models import APIClaudeOpenRequest, APIClaudeOpenResult, APIClaudeSession
 
 logger = logging.getLogger(__name__)
@@ -76,39 +90,139 @@ def _window_name(session_id: str, title: str) -> str:
     return f"cl-{_slugify_title(title)}-{session_id.replace('-', '')[:4]}"
 
 
+def _api_session(info: ClaudeSessionInfo) -> APIClaudeSession:
+    return APIClaudeSession(
+        id=info.id,
+        cwd=info.cwd,
+        title=info.title,
+        last_prompt=info.last_prompt,
+        last_active=info.last_active,
+        git_branch=info.git_branch,
+        version=info.version,
+        size_bytes=info.size_bytes,
+        project_dir=info.project_dir,
+        repo_root=info.repo_root,
+    )
+
+
+def _session_metadata(session_id: str, window: str, info: ClaudeSessionInfo) -> dict:
+    return {
+        "kind": "claude",
+        "claude_session_id": session_id,
+        "window": window,
+        "ai_title": info.title,
+    }
+
+
+async def _open_remote(
+    runner: BoxRunner, box: Box, session_id: str, command: str
+) -> APIClaudeOpenResult:
+    """Open (or select) the session's window on the remote ``box``, as the local open
+    does: the repo root's ``ts`` session on its own ``tmux -L ts-<name>`` server, the
+    window's cwd the session's exact cwd. Every value reaches the box as a quoted word
+    (``BoxRunner``)."""
+    try:
+        info = await get_remote_claude_session(runner, box.name, session_id)
+    except ClaudeBoxUnreadableError as exc:
+        raise Failure(REASON_INVALID, str(exc)) from exc
+    if info is None or not info.cwd:
+        raise Failure(REASON_NOT_FOUND, "Claude session not found")
+    session_dir = info.repo_root or info.cwd
+    window_dir = info.cwd
+    if (
+        not window_dir.startswith("/")
+        or not (
+            await runner.run(["test", "-d", window_dir], folder=None, timeout=_CHECK_TIMEOUT)
+        ).ok
+    ):
+        raise Failure(REASON_NOT_FOUND, "Working directory no longer exists")
+
+    session = ts_session_name(session_dir)
+    window = _window_name(session_id, info.title)
+    target = f"{session}:{window}"
+
+    async def tmux(args: list[str]) -> None:
+        ran = await runner.tmux(session, args)
+        if not ran.ok:
+            raise Failure(REASON_FAILED, f"tmux {args[0]} on {box.name}: {ran.errors.strip()}")
+
+    if not (await runner.tmux(session, ["has-session", "-t", f"={session}"])).ok:
+        await tmux(["new-session", "-d", "-s", session, "-c", session_dir])
+        for args in tmux_session_setup_args(session):
+            await runner.tmux(session, args)
+
+    listed = await runner.tmux(session, ["list-windows", "-t", session, "-F", "#{window_name}"])
+    already_open = listed.ok and window in {line.strip() for line in listed.output.splitlines()}
+    if already_open:
+        await tmux(["select-window", "-t", target])
+    else:
+        await tmux(["new-window", "-t", session, "-n", window, "-c", window_dir])
+        await tmux(["send-keys", "-t", target, "-l", command])
+        await tmux(["send-keys", "-t", target, "Enter"])
+        await tmux(["select-window", "-t", target])
+        # Best-effort, as on the local box: a box without ts-add records nothing.
+        try:
+            await runner.run(
+                remote_ts_history_words(session, session_dir),
+                folder=None,
+                timeout=_CHECK_TIMEOUT,
+            )
+        except Exception as exc:  # noqa: BLE001 - history is optional
+            logger.debug("ts-add on %s failed: %s", box.name, exc)
+        await state.create_or_update_session_async(
+            box_name=box.name,
+            session_name=session,
+            working_directory=session_dir,
+            metadata=_session_metadata(session_id, window, info),
+        )
+    return APIClaudeOpenResult(
+        box=box.name,
+        session_name=session,
+        working_directory=session_dir,
+        window=window,
+        already_open=already_open,
+    )
+
+
+# The limit of a small check on a remote box (does a folder exist).
+_CHECK_TIMEOUT = 15.0
+
+
 def get_router(deps: APIDependencies) -> APIRouter:
     router = APIRouter()
 
     @router.get("/claude/sessions", response_model=list[APIClaudeSession])
     async def list_sessions(
+        box: str = Query("local", min_length=1, max_length=255),
         limit: int = Query(100, ge=1, le=500),
         since_days: float | None = Query(None, gt=0),
+        application_config: AppConfig = Depends(deps.get_application_config),
     ) -> list[APIClaudeSession]:
-        infos = await asyncio.to_thread(list_claude_sessions, limit, since_days)
-        return [
-            APIClaudeSession(
-                id=info.id,
-                cwd=info.cwd,
-                title=info.title,
-                last_prompt=info.last_prompt,
-                last_active=info.last_active,
-                git_branch=info.git_branch,
-                version=info.version,
-                size_bytes=info.size_bytes,
-                project_dir=info.project_dir,
-                repo_root=info.repo_root,
-            )
-            for info in infos
-        ]
+        found = deps.get_box_or_404(application_config, box)
+        if is_local(found):
+            infos = await asyncio.to_thread(list_claude_sessions, limit, since_days)
+        else:
+            async with box_runner(deps, found, application_config) as runner:
+                try:
+                    infos = await list_remote_claude_sessions(runner, found.name, limit, since_days)
+                except ClaudeBoxUnreadableError as exc:
+                    raise Failure(REASON_INVALID, str(exc)) from exc
+        return [_api_session(info) for info in infos]
 
     @router.post("/claude/sessions/{session_id}/open", response_model=APIClaudeOpenResult)
     async def open_session(
-        session_id: str, body: APIClaudeOpenRequest | None = None
+        session_id: str,
+        body: APIClaudeOpenRequest | None = None,
+        application_config: AppConfig = Depends(deps.get_application_config),
     ) -> APIClaudeOpenResult:
         if not is_valid_session_id(session_id):
             raise Failure(REASON_INVALID, "Invalid Claude session id")
 
         command = _resolve_resume_command(body.command_template if body else None, session_id)
+        found = deps.get_box_or_404(application_config, body.box if body else "local")
+        if not is_local(found):
+            async with box_runner(deps, found, application_config) as runner:
+                return await _open_remote(runner, found, session_id, command)
 
         info = await asyncio.to_thread(get_claude_session, session_id)
         if info is None or not info.cwd:
@@ -159,19 +273,14 @@ def get_router(deps: APIDependencies) -> APIRouter:
             await _run_local_tmux_command(session, ["select-window", "-t", target])
             await record_ts_history(session, session_dir)
             await state.create_or_update_session_async(
-                box_name="local",
+                box_name=found.name,
                 session_name=session,
                 working_directory=session_dir,
-                metadata={
-                    "kind": "claude",
-                    "claude_session_id": session_id,
-                    "window": window,
-                    "ai_title": info.title,
-                },
+                metadata=_session_metadata(session_id, window, info),
             )
 
         return APIClaudeOpenResult(
-            box="local",
+            box=found.name,
             session_name=session,
             working_directory=session_dir,
             window=window,

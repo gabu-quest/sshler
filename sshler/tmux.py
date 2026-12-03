@@ -495,3 +495,26 @@ async def _configure_tmux_bindings(session_name: str) -> None:
     await _run_local_tmux_command(
         session_name, ["set-option", "-t", session_name, "status-style", f"bg={color},fg=colour231"]
     )
+
+
+def tmux_session_setup_args(session_name: str) -> list[list[str]]:
+    """The tmux commands (each its argument words) that ``_configure_tmux_bindings``
+    runs on a new session, for a box whose tmux is reached as words (a remote box,
+    through ``remote_tmux_command``): Ctrl+B c in the pane's folder, and the
+    session's status-bar colour."""
+    color = _tmux_color_for_session(session_name)
+    return [
+        ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"],
+        ["set-option", "-t", session_name, "status-style", f"bg={color},fg=colour231"],
+    ]
+
+
+# Records a session in the box's ts history when the box has ``ts-add`` (what
+# ``record_ts_history`` does on this machine); a box without it records nothing and
+# exits 0. A fixed text; the session and folder are its arguments, never its text.
+_REMOTE_TS_HISTORY = 'command -v ts-add >/dev/null 2>&1 || exit 0; exec ts-add "$1" "$2"'
+
+
+def remote_ts_history_words(session: str, directory: str) -> list[str]:
+    """The words of the command that records ``session`` in a remote box's ts history."""
+    return ["sh", "-c", _REMOTE_TS_HISTORY, "sh", session, directory]
