@@ -184,13 +184,16 @@ def head_lines(head: bytes) -> list[bytes]:
 
 def burst_titles(lines: Iterable[bytes]) -> list[bytes]:
     """The title lines of a transcript whose lines are given newest first: the newest
-    of each kind (in kind order), up to the end of its newest burst that holds a
-    ``custom-title`` or an ``ai-title``. A burst is title lines less than
-    ``BURST_GAP`` lines apart. Claude Code appends a lone ``last-prompt`` at the end
-    of a turn; such a burst is passed (its line is still the newest of its kind).
-    Stops taking lines as soon as that burst ends, or once every kind is held."""
+    of each kind (in kind order), up to the end of its newest full burst. A burst is
+    title lines less than ``BURST_GAP`` lines apart; a full burst holds a
+    ``last-prompt`` and a ``custom-title`` or ``ai-title``, as Claude Code writes them
+    every few turns. Any other burst (a lone ``last-prompt`` at the end of a turn, a
+    lone rename, a lone first AI title) is passed, its lines still the newest of their
+    kinds. Stops taking lines as soon as a full burst ends, or once every kind is
+    held. ``REMOTE_READ_SCRIPT`` runs the same rule in awk."""
     found: list[bytes | None] = [None] * len(TITLE_PREFIXES)
     since: int | None = None  # lines since the newest title line seen, once one is
+    has_title = has_prompt = False  # what the current burst holds
     for line in lines:
         kind = title_kind(line)
         if kind is not None:
@@ -198,13 +201,18 @@ def burst_titles(lines: Iterable[bytes]) -> list[bytes]:
                 found[kind] = line
                 if all(found):
                     break
+            if kind == 2:
+                has_prompt = True
+            else:
+                has_title = True
             since = 0
         elif since is not None:
             since += 1
             if since >= BURST_GAP:
-                if found[0] is not None or found[1] is not None:
+                if has_title and has_prompt:
                     break
-                since = None  # a lone last-prompt: on to the next burst
+                since = None  # not a full burst: on to the next one
+                has_title = has_prompt = False
     return [line for line in found if line is not None]
 
 
@@ -565,9 +573,11 @@ exit 0
 # file's bytes can hold it. A file that is not a readable regular file sends no
 # frame. The answer ends with ``<mark> end``.
 # ``burst_titles`` runs in awk, in bytes (LC_ALL=C), over the file's lines from
-# ``tac`` (which reads a file backwards; it stops when awk exits). tac joins a last
-# piece not ended by a newline to the line before it, so when the file does not end
-# in a newline the first line awk reads is dropped. awk stops past ``SCAN_BYTES``.
+# ``tac`` (which reads a file backwards; it stops when awk exits). When the file does
+# not end in a newline, tac joins its unended last piece to the front of the last
+# complete line, so awk's first record is the two together: the piece's byte length
+# (``cut``, from ``tail -n 1``) is cut off its front, leaving the complete line. awk
+# stops past ``SCAN_BYTES``.
 REMOTE_READ_SCRIPT = r"""mark=$1; c=$2; a=$3; l=$4; max=$5; cap=$6; gap=$7; shift 7
 i=0
 while [ $# -ge 2 ]; do
@@ -576,15 +586,18 @@ while [ $# -ge 2 ]; do
         head -c "$1" -- "$2" 2>/dev/null
         printf '\n%s %s s\n' "$mark" "$i"
         case $(tail -c 1 -- "$2" 2>/dev/null | od -An -tx1) in
-            *0a*) skip=0 ;;
-            *) skip=1 ;;
+            *0a*) cut=0 ;;
+            *) cut=$(tail -n 1 -- "$2" 2>/dev/null | wc -c) ;;
         esac
         tac -- "$2" 2>/dev/null |
-            LC_ALL=C awk -v skip="$skip" -v max="$max" -v cap="$cap" -v gap="$gap" \
+            LC_ALL=C awk -v cut="$cut" -v max="$max" -v cap="$cap" -v gap="$gap" \
                 -v c="$c" -v a="$a" -v l="$l" '
                 { used += length($0) + 1 }
                 used > cap { exit }
-                NR <= skip { next }
+                NR == 1 && cut > 0 {
+                    if (length($0) <= cut) next
+                    $0 = substr($0, cut + 1)
+                }
                 {
                     k = ""
                     if (length($0) <= max) {
@@ -597,11 +610,15 @@ while [ $# -ge 2 ]; do
                         if (k == "a" && ka == "") ka = $0
                         if (k == "l" && kl == "") kl = $0
                         if (kc != "" && ka != "" && kl != "") exit
+                        if (k == "l") bp = 1
+                        else bt = 1
                         since = 0
                         seen = 1
                     } else if (seen && ++since >= gap) {
-                        if (kc != "" || ka != "") exit
+                        if (bt && bp) exit
                         seen = 0
+                        bt = 0
+                        bp = 0
                     }
                 }
                 END {

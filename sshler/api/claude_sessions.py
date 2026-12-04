@@ -10,6 +10,7 @@ normal ``/ws/term`` flow. Only the box asked for is contacted.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -47,6 +48,7 @@ from .failure import (
     Failure,
 )
 from .models import APIClaudeOpenRequest, APIClaudeOpenResult, APIClaudeSession
+from .run_failures import ProgramNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +183,10 @@ async def _open_window(
     if not await session_exists(session):
         await tmux(["new-session", "-d", "-s", session, "-c", session_dir])
         for args in tmux_session_setup_args(session):
-            await runner.tmux(session, args)  # cosmetic: a failure leaves a plain session
+            # Best effort: a failure, a timeout or a missing tmux leaves a plain
+            # session and never fails the open (the commands that follow say so).
+            with contextlib.suppress(TimeoutError, ProgramNotFoundError):
+                await runner.tmux(session, args)
 
     listed = await tmux(["list-windows", "-t", session, "-F", _WINDOW_FORMAT])
     found = _find_window(listed.output, info.id)

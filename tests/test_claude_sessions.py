@@ -24,7 +24,8 @@ from sshler import claude_sessions as scanner
 from sshler import ssh_pool, state
 from sshler import tmux as tmux_module
 from sshler.api import claude_sessions as claude_api
-from sshler.api.box_runner import LocalRunner, Ran
+from sshler.api.box_runner import LocalRunner, Ran, TmuxTimeoutError
+from sshler.api.run_failures import ProgramNotFoundError
 from sshler.ssh_pool import SSHConnectionPool
 from sshler.tmux import LiveSessions
 from sshler.webapp import ServerSettings, make_app
@@ -827,6 +828,37 @@ def test_open_selects_and_marks_a_window_an_older_sshler_opened(tmp_path, monkey
     assert tmux_spy["created"] == []
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        lambda: TmuxTimeoutError("tmux timed out"),
+        lambda: ProgramNotFoundError("tmux", "local"),
+    ],
+    ids=["timeout", "error"],
+)
+def test_open_survives_a_failing_session_setup_command(tmp_path, monkeypatch, tmux_spy, failure):
+    """Regression (N5): the setup commands are best effort, yet a timeout or error in
+    one failed the open after the session was made."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".git").mkdir()
+    client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
+    spied = LocalRunner.tmux
+
+    async def failing_setup(self, session, args, *, timeout=None):
+        if args[0] == "bind-key" or (args[0] == "set-option" and "status-style" in args):
+            raise failure()
+        return await spied(self, session, args, timeout=timeout)
+
+    monkeypatch.setattr(LocalRunner, "tmux", failing_setup)
+
+    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+
+    assert resp.status_code == 200
+    assert resp.json()["already_open"] is False
+    assert ["send-keys", "-t", "@0", "Enter"] in [args for _, args in tmux_spy["runs"]]
+
+
 def test_open_fails_when_the_window_list_fails(tmp_path, monkeypatch, tmux_spy):
     """Regression (F9): a failed ``list-windows`` was read as "not open", so the
     resume command was typed again. It fails the request; nothing is typed."""
@@ -1020,8 +1052,9 @@ def test_a_title_past_the_first_megabyte_is_found(tmp_path, monkeypatch, bytes_r
     found, reading the head and, backwards, only as far as the title's burst."""
     body = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "old"})
     body += _filler_line(1000) * 2500  # 2.5 MB of assistant lines
-    body += _line({"type": "custom-title", "customTitle": "renamed late"})
-    body += _filler_line(1000) * 500
+    burst = _line({"type": "last-prompt", "lastPrompt": "lp"})
+    burst += _line({"type": "custom-title", "customTitle": "renamed late"})
+    body += burst + _filler_line(1000) * 500
     _transcript(tmp_path, monkeypatch, body)
     assert len(body) > 3_000_000
 
@@ -1034,10 +1067,7 @@ def test_a_title_past_the_first_megabyte_is_found(tmp_path, monkeypatch, bytes_r
     assert info.git_branch == "main"
     assert info.size_bytes == len(body)
     # Back to the newline before the third line under the burst (a single line here).
-    stop = (
-        len(body) - 500 * 1000 - len(_line({"type": "custom-title", "customTitle": "renamed late"}))
-    )
-    stop -= 3 * 1000
+    stop = len(body) - 500 * 1000 - len(burst) - 3 * 1000
     assert bytes_read[0] == HEAD + -(-(len(body) - stop + 1) // BLOCK) * BLOCK
 
 
@@ -1046,7 +1076,8 @@ def test_a_5_mb_deep_burst_of_a_20_mb_transcript_reads_about_5_mb(
 ):
     """The burst rule stops reading where the newest burst ends: about 5 MB of a
     20 MB file, not the 64 MB cap."""
-    burst = _line({"type": "custom-title", "customTitle": "renamed"})
+    burst = _line({"type": "last-prompt", "lastPrompt": "lp"})
+    burst += _line({"type": "custom-title", "customTitle": "renamed"})
     burst += _filler_line(1000) + _line({"type": "ai-title", "aiTitle": "by ai"})
     before = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "old"})
     before += _filler_line(1000) * 15_000
@@ -1152,14 +1183,19 @@ _T = {
     "newest_first,expected,taken",
     [
         # Lines before the first title line are passed; the newest of each kind kept.
-        (["x", "x", "a", "x", "c", "a0", "x", "x", "x", "c0"], ["c", "a"], 9),
+        (["x", "x", "a", "l", "x", "a0", "x", "x", "x", "c0"], ["a", "l"], 9),
         # Two title lines 3 lines apart are one burst; 4 apart are not.
-        (["a", "x", "x", "c", "x", "x", "x", "l"], ["c", "a"], 7),
+        (["a", "x", "x", "l", "x", "x", "x", "c"], ["a", "l"], 7),
         # A burst of a lone last-prompt (the end of a turn) is passed; its line stays
         # the newest of its kind.
         (["x", "l", "x", "x", "x", "x", "a", "l0", "x", "x", "x", "c"], ["a", "l"], 11),
         # Without any custom- or ai-title, every line is taken.
         (["l", "x", "x", "x", "l0", "x", "x", "x", "x"], ["l"], 9),
+        # A burst stops the read only when it holds a last-prompt and a custom or AI
+        # title: a lone rename (or lone AI title) is kept and the read goes on, so
+        # the older last-prompt is still found (N2, N3).
+        (["c", "x", "x", "x", "x", "l0", "a0", "c0"], ["c", "a0", "l0"], 7),
+        (["a", "x", "x", "x", "x", "l0", "c0", "a0"], ["c0", "a", "l0"], 7),
         # Once every kind is held, nothing more is taken.
         (["l", "c", "a", "c0", "x"], ["c", "a", "l"], 3),
         # A line holding a prefix further in is not a title line.
@@ -1758,6 +1794,36 @@ def test_a_file_shorter_than_the_head_keeps_its_unended_last_line_out(
 
     assert session["title"] == "done"
     assert session["last_prompt"] == "lp"
+
+
+@pytest.mark.parametrize("box", BOTH_BOXES)
+def test_a_complete_title_line_before_an_unended_piece_counts(box, request, tmp_path, monkeypatch):
+    """Regression (N1): on a remote box, ``tac`` joins the unended piece to the last
+    complete line, and the script dropped that joined record, losing the line."""
+    body = _line(_HEADER) + _line({"type": "custom-title", "customTitle": "old name"})
+    body += _line({"type": "last-prompt", "lastPrompt": "older prompt"}) + _filler_line(100)
+    body += _line({"type": "custom-title", "customTitle": "NEW NAME"})
+    body += _line({"type": "last-prompt", "lastPrompt": "newest prompt"})
+    body += b'{"type":"user","message":"still being wri'
+
+    session = _session_on(box, request, tmp_path, monkeypatch, body)
+
+    assert session["title"] == "NEW NAME"
+    assert session["last_prompt"] == "newest prompt"
+
+
+@pytest.mark.parametrize("box", BOTH_BOXES)
+def test_a_lone_rename_burst_keeps_the_older_last_prompt(box, request, tmp_path, monkeypatch):
+    """Regression (N2): a burst holding only a custom title stopped the read, so the
+    row lost the last prompt the whole-file reader gives."""
+    body = _line(_HEADER) + _line({"type": "last-prompt", "lastPrompt": "the prompt"})
+    body += _line({"type": "ai-title", "aiTitle": "by ai"}) + _filler_line(100) * 5
+    body += _line({"type": "custom-title", "customTitle": "renamed"}) + _filler_line(100) * 5
+
+    session = _session_on(box, request, tmp_path, monkeypatch, body)
+
+    assert session["title"] == "renamed"
+    assert session["last_prompt"] == "the prompt"
 
 
 # --------------------------------------------------------------------------- #
