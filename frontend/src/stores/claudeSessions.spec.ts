@@ -43,13 +43,36 @@ describe("claudeSessions store", () => {
 
     await store.load("tok");
 
-    expect(mockFetch).toHaveBeenCalledWith("tok");
+    expect(mockFetch).toHaveBeenCalledWith("tok", undefined);
     expect(store.sessions).toHaveLength(2);
     expect(store.sessions[0]?.title).toBe("Alpha");
     expect(store.sessions[1]?.title).toBe("Beta");
     expect(store.loaded).toBe(true);
     expect(store.error).toBeNull();
     expect(store.loading).toBe(false);
+  });
+
+  it("empties the list when the box changes and drops an answer for the old box", async () => {
+    const store = useClaudeSessionsStore();
+    let resolveOld: (rows: ClaudeSession[]) => void = () => {};
+    mockFetch.mockResolvedValueOnce([makeSession("keep", { title: "Local row" })]);
+    await store.load("tok", "local");
+    expect(store.sessions).toHaveLength(1);
+
+    mockFetch.mockImplementationOnce(
+      () => new Promise<ClaudeSession[]>((resolve) => (resolveOld = resolve)),
+    );
+    const oldLoad = store.load("tok", "local");
+    mockFetch.mockImplementationOnce(() => new Promise<ClaudeSession[]>(() => {}));
+    void store.load("tok", "other");
+
+    expect(store.sessions).toEqual([]);
+    expect(store.loading).toBe(true);
+
+    resolveOld([makeSession("stale", { title: "Stale row" })]);
+    await oldLoad;
+    expect(store.sessions).toEqual([]);
+    expect(store.loading).toBe(true);
   });
 
   it("clears sessions and records the error on failure", async () => {

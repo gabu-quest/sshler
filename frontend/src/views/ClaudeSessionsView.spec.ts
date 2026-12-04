@@ -504,6 +504,48 @@ describe("ClaudeSessionsView", () => {
       await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "local"));
     });
 
+    it("switching box while a request is pending shows only the new box's rows", async () => {
+      let resolveOld: (rows: ClaudeSession[]) => void = () => {};
+      mockFetch.mockImplementationOnce(
+        () => new Promise<ClaudeSession[]>((resolve) => (resolveOld = resolve)),
+      );
+      mockFetch.mockResolvedValueOnce([makeSession("n", { title: "New box row" })]);
+      const { useBoxesStore } = await import("@/stores/boxes");
+      useBoxesStore().setBoxes([
+        { name: "local", host: "localhost" },
+        { name: "gabu-server", host: "gabu-server" },
+      ] as never);
+      const screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "local"));
+
+      await fireEvent.update(screen.getByTestId("claude-box") as HTMLSelectElement, "gabu-server");
+      await screen.findByText("New box row");
+
+      resolveOld([makeSession("o", { title: "Old box row" })]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(screen.queryByText("Old box row")).toBeNull();
+      expect(screen.getByText("New box row")).toBeTruthy();
+    });
+
+    it("labels a Windows repo root and subfolder by their last folder", async () => {
+      mockFetch.mockResolvedValue([
+        makeSession("w1", {
+          title: "at root",
+          cwd: "C:\\Users\\me\\repo",
+          repo_root: "C:\\Users\\me\\repo",
+        }),
+        makeSession("w2", {
+          title: "in sub",
+          cwd: "C:\\Users\\me\\repo\\sub",
+          repo_root: "C:\\Users\\me\\repo",
+        }),
+      ]);
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+      expect(screen.getAllByTestId("claude-group").map((el) => el.textContent?.trim())).toEqual(["repo"]);
+      expect(screen.getByText("sub")).toBeTruthy();
+    });
+
     it("the picker changes ?box= and refetches", async () => {
       mockFetch.mockResolvedValue([]);
       const { useBoxesStore } = await import("@/stores/boxes");

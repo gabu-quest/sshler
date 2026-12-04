@@ -40,7 +40,7 @@ import {
 
 import { openClaudeSession } from "@/api/http";
 import type { ClaudeSession } from "@/api/types";
-import { useClaudeBox } from "@/composables/useClaudeBox";
+import { useBoxAnswer } from "@/composables/useBoxAnswer";
 import { isString, isStringArray, usePersistedRef } from "@/composables/usePersistedRef";
 import { useAppStore } from "@/stores/app";
 import { useBootstrapStore } from "@/stores/bootstrap";
@@ -63,7 +63,14 @@ const appStore = useAppStore();
 const boxesStore = useBoxesStore();
 
 // The box this page reads: ?box=, else the rail's box, else the machine itself.
-const box = useClaudeBox();
+const { answer } = useBoxAnswer(
+  () => (Array.isArray(route.query.box) ? route.query.box[0] : route.query.box) || appStore.activeBox || "local",
+  () => boxesStore.items,
+);
+const box = computed(() => {
+  const current = answer.value;
+  return current.kind === "known" ? current.box.name : current.kind === "unknown" ? current.name : "local";
+});
 const boxOptions = computed(() => {
   const options = boxesStore.items.map((item) => ({
     label: `${getEmojiForBox(item.name)} ${item.name}`,
@@ -149,16 +156,19 @@ interface SessionGroup {
 
 /** Last path segment of a directory (the human-readable repo/dir name). */
 function baseName(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return (idx >= 0 ? trimmed.slice(idx + 1) : trimmed) || path;
 }
 
 /** Subdirectory of a session relative to its repo root, or "" if at the root. */
 function subdirLabel(session: ClaudeSession): string {
-  const root = session.repo_root;
+  const root = session.repo_root?.replace(/[\\/]+$/, "");
   if (!root || !session.cwd || session.cwd === root) return "";
-  return session.cwd.startsWith(`${root}/`) ? session.cwd.slice(root.length + 1) : "";
+  const next = session.cwd.charAt(root.length);
+  return session.cwd.startsWith(root) && (next === "/" || next === "\\")
+    ? session.cwd.slice(root.length + 1)
+    : "";
 }
 
 function formatSize(bytes: number): string {
@@ -725,7 +735,7 @@ onUnmounted(() => {
   gap: 12px;
 }
 .claude-view__failure-text {
-  color: var(--n-error-color, #e88080);
+  color: var(--error);
 }
 .claude-view__count {
   opacity: 0.7;

@@ -126,11 +126,10 @@ const primaryLinks = computed(() => {
 
 const toolLinks = computed(() => {
   const boxQuery = buildBoxQuery();
-  const boxOnlyQuery = appStore.activeBox ? `?box=${encodeURIComponent(appStore.activeBox)}` : '';
   return [
     { to: `/commander${boxQuery}`, label: t("commander.title"), icon: PhColumns, shortcut: "Alt+C" },
     { to: "/boxes", label: t("nav.boxes"), icon: PhHardDrives, shortcut: "Alt+B" },
-    { to: `/claude${boxOnlyQuery}`, label: t("nav.claude"), icon: PhRobot, shortcut: "Alt+L" },
+    { to: `/claude${boxQuery}`, label: t("nav.claude"), icon: PhRobot, shortcut: "Alt+L" },
     { to: "/diff", label: t("nav.diff"), icon: PhGitDiff, shortcut: "Alt+D" },
     { to: "/progress", label: t("nav.progress"), icon: PhChartBar, shortcut: "Alt+P" },
     { to: "/artifacts", label: t("nav.artifacts"), icon: PhGlobe, shortcut: "Alt+A" },

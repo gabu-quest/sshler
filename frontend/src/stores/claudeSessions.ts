@@ -84,19 +84,35 @@ export const useClaudeSessionsStore = defineStore("claudeSessions", () => {
     return id in resumeOverrides.value;
   }
 
+  // The box the rows on screen belong to, and the newest request; an answer from an
+  // older request (another box, or an earlier reload) is dropped.
+  let shownBox: string | null = null;
+  let latest = 0;
+
   async function load(token: string | null, box?: string | null): Promise<void> {
+    const name = box ?? null;
+    const mine = ++latest;
+    if (name !== shownBox) {
+      // A new box: its rows must never sit under the old box's name.
+      sessions.value = [];
+      loaded.value = false;
+      shownBox = name;
+    }
     loading.value = true;
     error.value = null;
     errorReason.value = null;
     try {
-      sessions.value = await fetchClaudeSessions(token, box);
+      const rows = await fetchClaudeSessions(token, box);
+      if (mine !== latest) return;
+      sessions.value = rows;
       loaded.value = true;
     } catch (err) {
+      if (mine !== latest) return;
       error.value = errorText(err);
       errorReason.value = err instanceof ApiError ? err.reason : null;
       sessions.value = [];
     } finally {
-      loading.value = false;
+      if (mine === latest) loading.value = false;
     }
   }
 
