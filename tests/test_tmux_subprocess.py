@@ -39,6 +39,7 @@ FORKS_A_SERVER = (
     '  case "$arg" in\n'
     "    new-session|new|start-server|start)\n"
     '      sleep 30 & echo $! >> "$FORK_PID_FILE";;\n'
+    "    new-window) echo @1;;\n"
     "  esac\n"
     "done\n"
     "exit 0\n"
@@ -133,7 +134,6 @@ SITES: list[tuple[str, Callable[[], Awaitable[Any]], Any]] = [
     # A server past its limit was not asked: nothing seen, and nothing known missing.
     ("query_server", lambda: tmux._query_server(f"ts-{SESSION}"), UNASKED),
     ("query_default_server", lambda: tmux._query_default_server(), UNASKED),
-    ("list_local_window_names", lambda: tmux.list_local_window_names(SESSION), set()),
     ("list_local_pane_pids", lambda: tmux._list_local_pane_pids(SESSION), []),
     ("ts_add", lambda: tmux.record_ts_history(SESSION, "/tmp"), None),
     ("run_local_tmux_command", lambda: tmux._run_local_tmux_command(SESSION, ["bind-key"]), None),

@@ -65,7 +65,7 @@ The app opens at `http://127.0.0.1:8822` and redirects to the Vue SPA at `/app/`
 - See [`docs/diff-notebook.md`](docs/diff-notebook.md) for the full user guide.
 
 **🤖 Claude Session Dashboard**
-- **`/app/claude` — resume Claude Code sessions** - Lists every resumable [Claude Code](https://claude.ai/code) conversation on the box you pick, this machine or any SSH box with GNU find (read from `~/.claude/projects/*/*.jsonl` on that box), and one-click resumes any of them into a browser terminal there. Only the first 256 KB and last 1 MB of each transcript are read, on the box itself. Titles mirror Claude Code's own `/resume` picker: your `/rename` title first, then the AI-generated title, then the first prompt.
+- **`/app/claude` — resume Claude Code sessions** - Lists every resumable [Claude Code](https://claude.ai/code) conversation on the box you pick, this machine or any SSH box with GNU find and tac (read from `~/.claude/projects/*/*.jsonl` on that box), and one-click resumes any of them into a browser terminal there. Only the first 256 KB of each transcript and its newest title lines (read backwards from its end) are read, on the box itself. Titles mirror Claude Code's own `/resume` picker: your `/rename` title first, then the AI-generated title, then the first prompt.
 - **Grouped by git repo, collapsible** - Sessions are grouped by repo root (a conversation that ran in `repo/subdir` shows under `repo`, matching `/resume`), each in a collapsible section tagged with the same emoji the rest of the app uses for that directory. Sections start collapsed; a filter auto-expands matches, and Expand-all / Collapse-all buttons are one click away.
 - **Timeline with metadata** - Each repo's sessions sit on a timeline with dots colored by recency (green <1h, blue <1d, amber <1wk, grey older), plus per-session tags for the subdirectory, git branch, transcript size, and Claude Code version.
 - **Resume in place or jump** - **Resume** opens the conversation in the background — in the repo's top-level tmux session — and keeps you on the list; the ↗ button opens it *and* switches to the terminal. Re-resuming a session that's already open just focuses its tab, never restarting a running Claude.
@@ -879,7 +879,7 @@ sshler serve
 - **非破壊の整理** - ゴミ箱操作と CLI の remove はカタログ情報だけを解除し、元のファイルやディレクトリは変更しません。
 
 **🤖 Claude セッションダッシュボード**
-- **`/app/claude` — Claude Code セッションの再開** - このマシン上で再開可能な [Claude Code](https://claude.ai/code) の会話（`~/.claude/projects/*/*.jsonl` から読み取り）を一覧表示し、ワンクリックでブラウザ内ターミナルに再開します。タイトルは Claude Code の `/resume` ピッカーと同じ規則です（`/rename` で付けた名前 → AI 生成タイトル → 最初のプロンプトの順）。
+- **`/app/claude` — Claude Code セッションの再開** - 選んだボックス（このマシン、または GNU find と tac のある SSH ボックス）上で再開可能な [Claude Code](https://claude.ai/code) の会話（そのボックスの `~/.claude/projects/*/*.jsonl` から読み取り）を一覧表示し、ワンクリックでそのボックスのブラウザ内ターミナルに再開します。各履歴は先頭 256 KB と最新のタイトル行（末尾から逆向きに読み取り）だけを、ボックス上で読み取ります。タイトルは Claude Code の `/resume` ピッカーと同じ規則です（`/rename` で付けた名前 → AI 生成タイトル → 最初のプロンプトの順）。
 - **Git リポジトリ単位でグループ化・折りたたみ可能** - セッションはリポジトリのルート単位でグループ化されます（`repo/subdir` で実行した会話も `/resume` と同様に `repo` の下に表示）。各グループは折りたたみ可能で、アプリの他の場所と同じディレクトリ絵文字が付きます。初期状態は折りたたみで、フィルタ入力で該当グループが自動展開され、「すべて展開／すべて折りたたむ」ボタンもあります。
 - **メタデータ付きタイムライン** - 各リポジトリのセッションはタイムライン上に並び、点の色で最終更新の新しさを示します（緑 <1時間、青 <1日、橙 <1週間、それ以降は灰色）。サブディレクトリ・git ブランチ・履歴サイズ・Claude Code バージョンのタグも表示されます。
 - **その場で再開／ターミナルへ移動** - **再開**ボタンは会話をバックグラウンドで（リポジトリのトップレベル tmux セッション内に）開き、一覧に留まります。↗ ボタンは開いた上でターミナルに切り替えます。すでに開いているセッションを再度再開してもそのタブにフォーカスするだけで、実行中の Claude を再起動しません。

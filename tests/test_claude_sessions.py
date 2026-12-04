@@ -24,6 +24,7 @@ from sshler import claude_sessions as scanner
 from sshler import ssh_pool, state
 from sshler import tmux as tmux_module
 from sshler.api import claude_sessions as claude_api
+from sshler.api.box_runner import LocalRunner, Ran
 from sshler.ssh_pool import SSHConnectionPool
 from sshler.tmux import LiveSessions
 from sshler.webapp import ServerSettings, make_app
@@ -53,13 +54,18 @@ def _clear_scanner_cache():
     _clear_caches()
 
 
+def _dumps(obj: dict) -> str:
+    """One transcript line as Claude Code writes it: compact, its type first."""
+    return json.dumps(obj, separators=(",", ":"))
+
+
 def _write_lines(path: Path, lines: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _write_jsonl(path: Path, objs: list[dict]) -> None:
-    _write_lines(path, [json.dumps(obj) for obj in objs])
+    _write_lines(path, [_dumps(obj) for obj in objs])
 
 
 def _set_mtime(path: Path, when: float) -> None:
@@ -205,7 +211,7 @@ def test_title_found_after_oversized_line(tmp_path, monkeypatch):
     still found, and header cwd from before it is retained."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     path = tmp_path / "projects" / "-proj" / f"{UUID_C}.jsonl"
-    giant = json.dumps(
+    giant = _dumps(
         {
             "type": "assistant",
             "sessionId": UUID_C,
@@ -215,7 +221,7 @@ def test_title_found_after_oversized_line(tmp_path, monkeypatch):
     _write_lines(
         path,
         [
-            json.dumps(
+            _dumps(
                 {
                     "type": "user",
                     "promptSource": "typed",
@@ -225,7 +231,7 @@ def test_title_found_after_oversized_line(tmp_path, monkeypatch):
                 }
             ),
             giant,
-            json.dumps({"type": "custom-title", "customTitle": "survived", "sessionId": UUID_C}),
+            _dumps({"type": "custom-title", "customTitle": "survived", "sessionId": UUID_C}),
         ],
     )
     session = scanner.get_claude_session(UUID_C)
@@ -276,10 +282,10 @@ def test_scanner_skips_malformed_lines(tmp_path, monkeypatch):
     _write_lines(
         path,
         [
-            json.dumps({"type": "mode", "mode": "normal", "sessionId": UUID_D}),
+            _dumps({"type": "mode", "mode": "normal", "sessionId": UUID_D}),
             "this is not json {{{",
             "",
-            json.dumps(
+            _dumps(
                 {
                     "type": "user",
                     "promptSource": "typed",
@@ -288,7 +294,7 @@ def test_scanner_skips_malformed_lines(tmp_path, monkeypatch):
                     "sessionId": UUID_D,
                 }
             ),
-            json.dumps({"type": "ai-title", "aiTitle": "Title D", "sessionId": UUID_D}),
+            _dumps({"type": "ai-title", "aiTitle": "Title D", "sessionId": UUID_D}),
         ],
     )
 
@@ -409,28 +415,77 @@ def test_is_valid_session_id(value, expected):
 # --------------------------------------------------------------------------- #
 
 
+class _FakeTmux:
+    """tmux on one box: its sessions and their windows (id, name, Claude id mark),
+    every call logged. ``failing`` names the subcommands that fail."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, list[dict[str, str]]] = {}
+        self.calls: list[list[str]] = []
+        self.failing: set[str] = set()
+        self._next = 0
+
+    def window(self, session: str, name: str, mark: str = "") -> str:
+        """Add a window (as tmux or an older sshler made it); its id."""
+        window_id = f"@{self._next}"
+        self._next += 1
+        self.sessions.setdefault(session, []).append({"id": window_id, "name": name, "mark": mark})
+        return window_id
+
+    def run(self, args: list[str]) -> tuple[int, bytes]:
+        self.calls.append(args)
+        if args[0] in self.failing:
+            return 1, b""
+        if args[0] == "has-session":
+            return (0 if args[2].removeprefix("=") in self.sessions else 1), b""
+        if args[0] == "new-session":
+            self.sessions[args[args.index("-s") + 1]] = []
+            return 0, b""
+        if args[0] == "list-windows":
+            name = args[args.index("-t") + 1]
+            if name not in self.sessions:
+                return 1, b""
+            assert args[args.index("-F") + 1] == claude_api._WINDOW_FORMAT
+            lines = [f"{w['id']}\t{w['mark']}\t{w['name']}\n" for w in self.sessions[name]]
+            return 0, "".join(lines).encode()
+        if args[0] == "new-window":
+            window_id = self.window(args[args.index("-t") + 1], args[args.index("-n") + 1])
+            return 0, (f"{window_id}\n" if "-P" in args else "").encode()
+        if args[:2] == ["set-option", "-w"] and args[4] == claude_api.CLAUDE_ID_OPTION:
+            for windows in self.sessions.values():
+                for w in windows:
+                    if w["id"] == args[3]:
+                        w["mark"] = args[5]
+        return 0, b""
+
+    def answer(self, words: list[str]) -> tuple[int, bytes]:
+        """A remote tmux command line, ``tmux -L ts-<name> ARGS``."""
+        assert words[1] == "-L" and words[2].startswith("ts-")
+        return self.run(words[3:])
+
+    def windows(self, session: str) -> list[tuple[str, str]]:
+        return [(w["name"], w["mark"]) for w in self.sessions.get(session, [])]
+
+
 @pytest.fixture
 def tmux_spy(monkeypatch):
-    """Patch tmux + persistence; record every interaction. No real tmux."""
+    """The local box's tmux is a ``_FakeTmux`` (no real tmux); persistence is patched.
+    ``runs`` logs ``(session, args)``; a session is live when the fake holds it."""
+    fake = _FakeTmux()
     runs: list[tuple[str, list[str]]] = []
     created: list[dict] = []
-    live: set[str] = set()  # live tmux sessions
-    windows: set[str] = set()  # window names in the (single) session under test
+    history: list[tuple[str, str]] = []
 
-    async def fake_run(name, args):
-        runs.append((name, list(args)))
+    async def fake_tmux(self, session, args, *, timeout=None):
+        runs.append((session, list(args)))
+        status, out = fake.run(list(args))
+        return Ran(status, out.decode(), "")
 
     async def fake_discover():
-        return LiveSessions(frozenset(live))
-
-    async def fake_windows(session):
-        return set(windows)
-
-    async def fake_configure(session):
-        return None
+        return LiveSessions(frozenset(fake.sessions))
 
     async def fake_record(name, directory):
-        return None
+        history.append((name, directory))
 
     async def fake_create(box_name, session_name, working_directory, metadata=None):
         created.append(
@@ -443,14 +498,12 @@ def tmux_spy(monkeypatch):
         )
         return None
 
-    monkeypatch.setattr(claude_api, "_run_local_tmux_command", fake_run)
+    monkeypatch.setattr(LocalRunner, "tmux", fake_tmux)
     monkeypatch.setattr(claude_api, "discover_local_sessions", fake_discover)
-    monkeypatch.setattr(claude_api, "list_local_window_names", fake_windows)
-    monkeypatch.setattr(claude_api, "_configure_tmux_bindings", fake_configure)
     monkeypatch.setattr(claude_api, "record_ts_history", fake_record)
     monkeypatch.setattr(state, "create_or_update_session_async", fake_create)
 
-    return {"runs": runs, "created": created, "live": live, "windows": windows}
+    return {"runs": runs, "created": created, "fake": fake, "history": history}
 
 
 def _make_client(tmp_path, monkeypatch, *, work_cwd: str) -> TestClient:
@@ -545,17 +598,24 @@ def test_open_spawns_and_sends_resume(tmp_path, monkeypatch, tmux_spy):
     assert session == "work"  # ts basename of the dir (no hash)
     assert window == f"cl-work-sessi-{UUID_A.replace('-', '')[:4]}"  # slug of title "Work Session"
     assert body["already_open"] is False
-    target = f"{session}:{window}"
 
-    # dir session created, then the conversation's own window inside it.
-    assert (session, ["new-session", "-d", "-s", session, "-c", str(work)]) in tmux_spy["runs"]
-    new_window = (session, ["new-window", "-t", session, "-n", window, "-c", str(work)])
-    assert new_window in tmux_spy["runs"]
-    # resume typed into that window literally, then Enter, then focus it.
-    resume_keys = (session, ["send-keys", "-t", target, "-l", f"claude --resume {UUID_A}"])
-    assert resume_keys in tmux_spy["runs"]
-    assert (session, ["send-keys", "-t", target, "Enter"]) in tmux_spy["runs"]
-    assert (session, ["select-window", "-t", target]) in tmux_spy["runs"]
+    # The dir session is made and set up, then the conversation's own window inside
+    # it, marked with the session id; the resume is typed into it literally, then
+    # Enter, then it is focused.
+    color = tmux_module._tmux_color_for_session(session)
+    assert [args for _, args in tmux_spy["runs"]] == [
+        ["new-session", "-d", "-s", session, "-c", str(work)],
+        ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"],
+        ["set-option", "-t", session, "status-style", f"bg={color},fg=colour231"],
+        ["list-windows", "-t", session, "-F", claude_api._WINDOW_FORMAT],
+        ["new-window", "-P", "-F", "#{window_id}", "-t", session, "-n", window, "-c", str(work)],
+        ["set-option", "-w", "-t", "@0", claude_api.CLAUDE_ID_OPTION, UUID_A],
+        ["send-keys", "-t", "@0", "-l", f"claude --resume {UUID_A}"],
+        ["send-keys", "-t", "@0", "Enter"],
+        ["select-window", "-t", "@0"],
+    ]
+    assert {name for name, _ in tmux_spy["runs"]} == {session}
+    assert tmux_spy["history"] == [(session, str(work))]
 
     # Persisted as a claude-kind session under the dir session name.
     assert len(tmux_spy["created"]) == 1
@@ -586,13 +646,12 @@ def test_open_resumes_subdir_session_into_repo_root(tmp_path, monkeypatch, tmux_
     # under), NOT the subdir.
     assert session == "myrepo"
     assert body["working_directory"] == str(repo)
-    target = f"{session}:{window}"
     # But the window's shell starts in the EXACT subdir so `claude --resume` (which
     # is cwd-scoped) can find the session; the repo-root session is created first.
     assert (session, ["new-session", "-d", "-s", session, "-c", str(repo)]) in tmux_spy["runs"]
-    sub_window = (session, ["new-window", "-t", session, "-n", window, "-c", str(sub)])
-    assert sub_window in tmux_spy["runs"]
-    resume_keys = (session, ["send-keys", "-t", target, "-l", f"claude --resume {UUID_A}"])
+    sub_window = ["new-window", "-P", "-F", "#{window_id}", "-t", session, "-n", window]
+    assert (session, [*sub_window, "-c", str(sub)]) in tmux_spy["runs"]
+    resume_keys = (session, ["send-keys", "-t", "@0", "-l", f"claude --resume {UUID_A}"])
     assert resume_keys in tmux_spy["runs"]
     # Persisted under the repo-root session name.
     assert tmux_spy["created"][0]["session_name"] == "myrepo"
@@ -612,11 +671,10 @@ def test_open_uses_custom_command_template(tmp_path, monkeypatch, tmux_spy):
     )
     assert resp.status_code == 200
     body = resp.json()
-    target = f"{body['session_name']}:{body['window']}"
     # The {id} placeholder is replaced with the validated UUID; the rest is typed verbatim.
     assert (
         body["session_name"],
-        ["send-keys", "-t", target, "-l", f"claudeee --resume {UUID_A} --foo"],
+        ["send-keys", "-t", "@0", "-l", f"claudeee --resume {UUID_A} --foo"],
     ) in tmux_spy["runs"]
 
 
@@ -680,6 +738,11 @@ def test_open_same_session_distinct_windows_for_same_dir(tmp_path, monkeypatch, 
     assert b["window"] == f"cl-two-{UUID_B.replace('-', '')[:4]}"
 
 
+def _typed(runs: list[tuple[str, list[str]]]) -> list[str]:
+    """The text typed into a window (``send-keys -l``), in order."""
+    return [args[-1] for _, args in runs if args[:1] == ["send-keys"] and "-l" in args]
+
+
 def test_open_reselects_existing_window(tmp_path, monkeypatch, tmux_spy):
     """Re-opening a conversation whose window already exists selects it and does
     NOT re-type the resume command (never disturb a running claude)."""
@@ -691,13 +754,7 @@ def test_open_reselects_existing_window(tmp_path, monkeypatch, tmux_spy):
     first = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers()).json()
     session, window = first["session_name"], first["window"]
     assert first["already_open"] is False
-    assert len([r for r in tmux_spy["runs"] if r[1][:1] == ["send-keys"]]) == 2
-
-    # Simulate the session live AND this window already present, then re-open.
-    tmux_spy["runs"].clear()
-    tmux_spy["created"].clear()
-    tmux_spy["live"].add(session)
-    tmux_spy["windows"].add(window)
+    runs_after_first = len(tmux_spy["runs"])
 
     second = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
     assert second.status_code == 200
@@ -706,9 +763,86 @@ def test_open_reselects_existing_window(tmp_path, monkeypatch, tmux_spy):
     assert body["session_name"] == session
     assert body["window"] == window
     # Selected the existing window; nothing spawned, typed, or persisted.
-    assert (session, ["select-window", "-t", f"{session}:{window}"]) in tmux_spy["runs"]
-    assert not any(r[1][:1] == ["send-keys"] for r in tmux_spy["runs"])
-    assert not any(r[1][:1] == ["new-window"] for r in tmux_spy["runs"])
+    assert [args for _, args in tmux_spy["runs"][runs_after_first:]] == [
+        ["list-windows", "-t", session, "-F", claude_api._WINDOW_FORMAT],
+        ["select-window", "-t", "@0"],
+    ]
+    assert _typed(tmux_spy["runs"]) == [f"claude --resume {UUID_A}"]
+    assert len(tmux_spy["created"]) == 1
+
+
+def test_open_twice_with_the_title_changed_between_gives_one_window(
+    tmp_path, monkeypatch, tmux_spy
+):
+    """Regression (F10): the window was found by a name built from the title, so a
+    title that changed between two opens (a rename, a new AI title) made a second
+    window and typed ``claude --resume`` into it while the first still ran. The
+    window is now found by its session-id mark."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".git").mkdir()
+    client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
+    url = f"/api/v1/claude/sessions/{UUID_A}/open"
+
+    first = client.post(url, headers=_headers()).json()
+    transcript = tmp_path / "claude" / "projects" / "-work" / f"{UUID_A}.jsonl"
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(_dumps({"type": "custom-title", "customTitle": "Renamed Later"}) + "\n")
+    second = client.post(url, headers=_headers()).json()
+
+    assert first["window"] == f"cl-work-sessi-{UUID_A.replace('-', '')[:4]}"
+    assert second["already_open"] is True
+    assert second["window"] == first["window"]
+    assert tmux_spy["fake"].windows("work") == [(first["window"], UUID_A)]
+    assert _typed(tmux_spy["runs"]) == [f"claude --resume {UUID_A}"]
+
+
+def test_open_selects_and_marks_a_window_an_older_sshler_opened(tmp_path, monkeypatch, tmux_spy):
+    """A window from before the mark (named ``cl-<slug>-<4hex>``, any slug) is this
+    session's: it is marked and selected, never typed into."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".git").mkdir()
+    client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
+    fake = tmux_spy["fake"]
+    fake.window("work", "zsh")
+    fake.window("work", "cl-old-title-bbbb")  # another session's, by its id suffix
+    old = fake.window("work", "cl-old-title-aaaa")
+
+    body = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers()).json()
+
+    assert body["already_open"] is True
+    assert body["window"] == "cl-old-title-aaaa"
+    assert old == "@2"
+    assert fake.windows("work") == [
+        ("zsh", ""),
+        ("cl-old-title-bbbb", ""),
+        ("cl-old-title-aaaa", UUID_A),
+    ]
+    assert [args for _, args in tmux_spy["runs"]][-2:] == [
+        ["set-option", "-w", "-t", "@2", claude_api.CLAUDE_ID_OPTION, UUID_A],
+        ["select-window", "-t", "@2"],
+    ]
+    assert _typed(tmux_spy["runs"]) == []
+    assert tmux_spy["created"] == []
+
+
+def test_open_fails_when_the_window_list_fails(tmp_path, monkeypatch, tmux_spy):
+    """Regression (F9): a failed ``list-windows`` was read as "not open", so the
+    resume command was typed again. It fails the request; nothing is typed."""
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / ".git").mkdir()
+    client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
+    tmux_spy["fake"].window("work", "zsh")
+    tmux_spy["fake"].failing.add("list-windows")
+
+    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "tmux list-windows on local failed", "reason": "failed"}
+    assert _typed(tmux_spy["runs"]) == []
+    assert not any(args[0] == "new-window" for _, args in tmux_spy["runs"])
     assert tmux_spy["created"] == []
 
 
@@ -794,6 +928,7 @@ def test_open_seen_session_is_used_even_when_the_list_is_incomplete(
         return LiveSessions(frozenset({"work"}), complete=False)
 
     monkeypatch.setattr(claude_api, "discover_local_sessions", incomplete)
+    tmux_spy["fake"].window("work", "zsh")
 
     resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
     assert resp.status_code == 200
@@ -802,11 +937,13 @@ def test_open_seen_session_is_used_even_when_the_list_is_incomplete(
 
 
 # --------------------------------------------------------------------------- #
-# The windows: a transcript is read as its head and its tail
+# A transcript is read as its head and its newest title burst
 # --------------------------------------------------------------------------- #
 
 HEAD = scanner.HEAD_BYTES
-TAIL = scanner.TAIL_BYTES
+SCAN = scanner.SCAN_BYTES
+BLOCK = scanner._BACK_BLOCK
+MB = 1024 * 1024
 
 
 def _filler_line(length: int) -> bytes:
@@ -817,7 +954,7 @@ def _filler_line(length: int) -> bytes:
 
 
 def _line(obj: dict) -> bytes:
-    return json.dumps(obj).encode() + b"\n"
+    return _dumps(obj).encode() + b"\n"
 
 
 _HEADER = {
@@ -878,12 +1015,9 @@ def _transcript(tmp_path: Path, monkeypatch, body: bytes) -> Path:
     return path
 
 
-def test_a_title_past_the_first_megabyte_is_found_reading_only_the_windows(
-    tmp_path, monkeypatch, bytes_read
-):
-    """Regression: the reader streamed the whole file, so a 1.5 GB session was read
-    in full on every refresh after it grew. Now only the head and tail are read, and
-    the newest title (2.5 MB into a 3 MB file) is still found."""
+def test_a_title_past_the_first_megabyte_is_found(tmp_path, monkeypatch, bytes_read):
+    """The newest title (2.5 MB into a 3 MB file, the last 0.5 MB without one) is
+    found, reading the head and, backwards, only as far as the title's burst."""
     body = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "old"})
     body += _filler_line(1000) * 2500  # 2.5 MB of assistant lines
     body += _line({"type": "custom-title", "customTitle": "renamed late"})
@@ -899,66 +1033,190 @@ def test_a_title_past_the_first_megabyte_is_found_reading_only_the_windows(
     assert info.version == "2.1.0"
     assert info.git_branch == "main"
     assert info.size_bytes == len(body)
-    assert bytes_read[0] == HEAD + TAIL  # 1,310,720 bytes of a 3 MB file
+    # Back to the newline before the third line under the burst (a single line here).
+    stop = (
+        len(body) - 500 * 1000 - len(_line({"type": "custom-title", "customTitle": "renamed late"}))
+    )
+    stop -= 3 * 1000
+    assert bytes_read[0] == HEAD + -(-(len(body) - stop + 1) // BLOCK) * BLOCK
 
 
-def test_a_file_under_the_whole_limit_is_read_once_whole(tmp_path, monkeypatch, bytes_read):
-    """At 1.25 MB or less the two windows would overlap: the file is read once."""
-    body = _line(_HEADER) + _filler_line(1000) * 600
-    body += _line({"type": "ai-title", "aiTitle": "middle"}) + _filler_line(1000) * 600
-    _transcript(tmp_path, monkeypatch, body)
-    assert len(body) <= scanner.WHOLE_LIMIT
-
-    info = scanner.get_claude_session(UUID_A)
-
-    assert info is not None
-    assert info.title == "middle"
-    assert bytes_read[0] == len(body)
-
-
-def test_a_line_cut_by_the_tail_edge_is_not_parsed(tmp_path, monkeypatch):
-    """The tail starts inside a line whose cut-off end is itself a valid title line:
-    parsing it would give the title FAKE. The cut line is dropped; REAL stays."""
-    head = _line(_HEADER) + _line({"type": "custom-title", "customTitle": "REAL"})
-    fake = b'{"type":"custom-title","customTitle":"FAKE"}'
-    straddling = b'{"pad":"' + b"y" * 1000 + b'"} ' + fake + b"\n"
-    # The tail is the last TAIL bytes: `fake`, its newline, then `after`.
-    rest = TAIL - len(fake) - 1
-    after = _filler_line(1000) * (rest // 1000 - 1) + _filler_line(1000 + rest % 1000)
-    body = head + _filler_line(1000) * 300 + straddling + after
-    assert len(body) > scanner.WHOLE_LIMIT
-    assert body[len(body) - TAIL :].startswith(fake)
+def test_a_5_mb_deep_burst_of_a_20_mb_transcript_reads_about_5_mb(
+    tmp_path, monkeypatch, bytes_read
+):
+    """The burst rule stops reading where the newest burst ends: about 5 MB of a
+    20 MB file, not the 64 MB cap."""
+    burst = _line({"type": "custom-title", "customTitle": "renamed"})
+    burst += _filler_line(1000) + _line({"type": "ai-title", "aiTitle": "by ai"})
+    before = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "old"})
+    before += _filler_line(1000) * 15_000
+    body = before + burst + _filler_line(1000) * 5_000
     _transcript(tmp_path, monkeypatch, body)
 
     info = scanner.get_claude_session(UUID_A)
 
     assert info is not None
-    assert info.title == "REAL"
+    assert info.title == "renamed"
+    # Reading stops at the third line under the burst; blocks are read from the end.
+    stop = len(before) - 3 * 1000
+    assert bytes_read[0] == HEAD + -(-(len(body) - stop + 1) // BLOCK) * BLOCK
+    assert 5_000_000 < bytes_read[0] - HEAD < 5_000_000 + 2 * BLOCK  # 5 MB of filler
 
 
-def test_a_line_longer_than_the_tail_window_gives_nothing_from_the_tail(tmp_path, monkeypatch):
-    body = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "from the head"})
-    body += _filler_line(TAIL + 500_000)  # one line longer than the whole tail
-    _transcript(tmp_path, monkeypatch, body)
+def _sparse_transcript(tmp_path: Path, monkeypatch, size: int, at: int, middle: bytes) -> Path:
+    """A transcript of ``size`` bytes, most of it a hole of NUL bytes (no newline: one
+    long line, never a title): ``_HEADER`` and a ``custom-title`` "REAL" first,
+    ``middle`` written at offset ``at``, and its last bytes a newline then a filler
+    line."""
+    path = _transcript(tmp_path, monkeypatch, b"")
+    end = b"\n" + _filler_line(1000)
+    with path.open("r+b") as handle:
+        handle.write(_line(_HEADER) + _line({"type": "custom-title", "customTitle": "REAL"}))
+        handle.seek(at)
+        handle.write(middle)
+        handle.seek(size - len(end))
+        handle.write(end)
+    assert path.stat().st_size == size
+    return path
+
+
+def test_a_transcript_over_the_cap_is_read_back_no_further_than_the_cap(
+    tmp_path, monkeypatch, bytes_read
+):
+    """The line under the burst is one long line (the hole) reaching past the cap:
+    reading goes back to the cap and no further."""
+    size = SCAN + 8 * MB
+    late = b"\n" + _line({"type": "custom-title", "customTitle": "late"})
+    _sparse_transcript(tmp_path, monkeypatch, size, size - 10_000, late)
 
     info = scanner.get_claude_session(UUID_A)
 
     assert info is not None
-    assert info.title == "from the head"
+    assert info.title == "late"
     assert info.cwd == "/w"
+    assert bytes_read[0] == HEAD + SCAN + 1
+
+
+def test_a_line_cut_by_the_scan_edge_is_not_parsed(tmp_path, monkeypatch):
+    """The cap falls inside a line whose cut-off end is itself a valid title line:
+    parsing it would give the title FAKE. The cut line is dropped; with no title line
+    within the cap the title is the first typed prompt (REAL, in the head, is too far
+    back to count)."""
+    size = SCAN + 8 * MB
+    fake = _line({"type": "custom-title", "customTitle": "FAKE"})
+    _sparse_transcript(tmp_path, monkeypatch, size, size - SCAN, fake)  # a NUL before it
+
+    info = scanner.get_claude_session(UUID_A)
+
+    assert info is not None
+    assert info.title == "first typed"
+
+
+def test_a_line_that_starts_at_the_scan_edge_is_read(tmp_path, monkeypatch):
+    """The same place, but the byte before the cap is a newline: the line is whole
+    and counts."""
+    size = SCAN + 8 * MB
+    edge = b"\n" + _line({"type": "custom-title", "customTitle": "EDGE"})
+    _sparse_transcript(tmp_path, monkeypatch, size, size - SCAN - 1, edge)
+
+    info = scanner.get_claude_session(UUID_A)
+
+    assert info is not None
+    assert info.title == "EDGE"
 
 
 @pytest.mark.parametrize(
-    "head,tail,expected",
+    "data,expected",
     [
-        (b'{"a":1}\n{"b":2}\n', None, [b'{"a":1}', b'{"b":2}']),
-        (b'{"a":1}\n{"b":2}', None, [b'{"a":1}', b'{"b":2}']),
-        (b'{"a":1}\n{"cu', b't":1}\n{"z":9}\n', [b'{"a":1}', b'{"z":9}']),
-        (b"no newline in the head", b"nor in the tail", []),
+        (b'{"a":1}\n{"b":2}\n', [b'{"a":1}', b'{"b":2}']),
+        (b'{"a":1}\n{"cut', [b'{"a":1}']),
+        (b"no newline in the head", []),
     ],
 )
-def test_window_lines(head, tail, expected):
-    assert list(scanner.window_lines(head, tail)) == expected
+def test_head_lines(data, expected):
+    assert scanner.head_lines(data) == expected
+
+
+_T = {
+    "c": b'{"type":"custom-title","customTitle":"c"}',
+    "c0": b'{"type":"custom-title","customTitle":"c0"}',
+    "a": b'{"type":"ai-title","aiTitle":"a"}',
+    "a0": b'{"type":"ai-title","aiTitle":"a0"}',
+    "l": b'{"type":"last-prompt","lastPrompt":"l"}',
+    "l0": b'{"type":"last-prompt","lastPrompt":"l0"}',
+    "x": b'{"type":"assistant"}',
+}
+
+
+@pytest.mark.parametrize(
+    "newest_first,expected,taken",
+    [
+        # Lines before the first title line are passed; the newest of each kind kept.
+        (["x", "x", "a", "x", "c", "a0", "x", "x", "x", "c0"], ["c", "a"], 9),
+        # Two title lines 3 lines apart are one burst; 4 apart are not.
+        (["a", "x", "x", "c", "x", "x", "x", "l"], ["c", "a"], 7),
+        # A burst of a lone last-prompt (the end of a turn) is passed; its line stays
+        # the newest of its kind.
+        (["x", "l", "x", "x", "x", "x", "a", "l0", "x", "x", "x", "c"], ["a", "l"], 11),
+        # Without any custom- or ai-title, every line is taken.
+        (["l", "x", "x", "x", "l0", "x", "x", "x", "x"], ["l"], 9),
+        # Once every kind is held, nothing more is taken.
+        (["l", "c", "a", "c0", "x"], ["c", "a", "l"], 3),
+        # A line holding a prefix further in is not a title line.
+        (["a", b'{"x":1,"type":"custom-title"}', "x", "x"], ["a"], 4),
+        ([], [], 0),
+    ],
+)
+def test_burst_titles(newest_first, expected, taken):
+    lines = [_T.get(line, line) if isinstance(line, str) else line for line in newest_first]
+    seen: list[bytes] = []
+
+    def given():
+        for line in lines:
+            seen.append(line)
+            yield line
+
+    assert scanner.burst_titles(given()) == [_T[name] for name in expected]
+    assert len(seen) == taken
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (b"a\nb\nc\n", [b"c", b"b", b"a"]),
+        (b"a\nb\nunended", [b"b", b"a"]),
+        (b"unended", []),
+        (b"\n\n", [b"", b""]),
+    ],
+)
+def test_lines_backward(tmp_path, body, expected):
+    path = tmp_path / "t"
+    path.write_bytes(body)
+    with path.open("rb") as handle:
+        assert list(scanner.lines_backward(handle, len(body))) == expected
+
+
+def test_lines_backward_gives_a_long_line_once_as_empty_without_reading_it_all(
+    tmp_path, bytes_read
+):
+    """Lines across block edges come back whole; a line longer than the title limit
+    comes back once, empty, as soon as it is known to be too long."""
+    long = b"L" * (4 * MB)
+    tail = b"".join(b"%06d" % n + b"y" * 993 + b"\n" for n in range(200))  # 1000 B lines
+    path = tmp_path / "t"
+    path.write_bytes(b"first\n" + long + b"\n" + tail)
+    size = path.stat().st_size
+
+    with path.open("rb") as handle:
+        lines = scanner.lines_backward(handle, size)
+        newest = [next(lines) for _ in range(201)]
+        read_then = bytes_read[0]
+        rest = list(lines)
+
+    assert newest[:200] == [b"%06d" % n + b"y" * 993 for n in reversed(range(200))]
+    assert newest[200] == b""
+    assert read_then <= len(tail) + scanner.TITLE_LINE_MAX + 2 * BLOCK
+    assert rest == [b"first"]
 
 
 def test_a_listing_with_an_error_line_mixed_in_reads_only_marked_records():
@@ -993,38 +1251,14 @@ _SCRIPTS = (
 )
 
 
-class _FakeTmux:
-    """The tmux of the remote box: sessions and their windows, every call logged."""
-
-    def __init__(self) -> None:
-        self.sessions: dict[str, list[str]] = {}
-        self.calls: list[list[str]] = []
-
-    def answer(self, words: list[str]) -> tuple[int, bytes]:
-        assert words[1] == "-L" and words[2].startswith("ts-")
-        args = words[3:]
-        self.calls.append(args)
-        if args[0] == "has-session":
-            return (0 if args[2].removeprefix("=") in self.sessions else 1), b""
-        if args[0] == "new-session":
-            self.sessions[args[args.index("-s") + 1]] = []
-            return 0, b""
-        if args[0] == "list-windows":
-            name = args[args.index("-t") + 1]
-            if name not in self.sessions:
-                return 1, b""
-            return 0, "".join(f"{w}\n" for w in self.sessions[name]).encode()
-        if args[0] == "new-window":
-            self.sessions[args[args.index("-t") + 1]].append(args[args.index("-n") + 1])
-        return 0, b""
-
-
 class _RemoteBox:
     """An asyncssh server on its own event loop (so a sync test client can reach it)
     standing in for a remote box. A command line is split into words with ``shlex``
     and never handed to a shell: the reader's own scripts run as ``sh -c SCRIPT``
     with their arguments as words, ``test -d`` is answered in Python, tmux by
-    ``_FakeTmux``; any other command answers 127. ``commands`` logs every word list."""
+    ``_FakeTmux``; any other command answers 127. ``commands`` logs every word list.
+    ``status_of`` forces the exit status of a script; a script in ``cut`` sends only
+    the first half of its output, as a connection lost part-way would."""
 
     def __init__(self, tmp_path: Path, claude_dir: Path, path: str) -> None:
         self.env = {"PATH": path, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(claude_dir)}
@@ -1032,6 +1266,8 @@ class _RemoteBox:
         self.workdir.mkdir()
         self.tmux = _FakeTmux()
         self.commands: list[list[str]] = []
+        self.status_of: dict[str, int] = {}
+        self.cut: set[str] = set()
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
@@ -1091,13 +1327,16 @@ class _RemoteBox:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             out, _ = await child.communicate()
-            status = child.returncode or 0
+            status = self.status_of.get(words[2], child.returncode or 0)
+            if words[2] in self.cut:
+                out = out[: len(out) // 2]
         process.stdout.write(out)
         process.exit(status)
 
     def reads(self) -> list[list[str]]:
-        """The batched window reads, each the list of its file arguments."""
-        return [w[7:] for w in self.commands if w[2:3] == [scanner.REMOTE_READ_SCRIPT]]
+        """The batched reads, each the list of the paths it read (the second of the two
+        words of each file)."""
+        return [w[11:][1::2] for w in self.commands if w[2:3] == [scanner.REMOTE_READ_SCRIPT]]
 
     def close(self) -> None:
         async def _close() -> None:
@@ -1186,7 +1425,7 @@ def remote(tmp_path, monkeypatch):
         env.box.close()
 
 
-posix_box = pytest.mark.posix_only("a remote box whose reader runs POSIX sh and GNU find")
+posix_box = pytest.mark.posix_only("a remote box whose reader runs POSIX sh, GNU find and GNU tac")
 
 
 @posix_box
@@ -1220,10 +1459,15 @@ def test_remote_list_reads_titles_in_priority_order(remote):
     assert data[1]["last_active"] == BASE_TIME + 300
     assert data[0]["size_bytes"] == big.stat().st_size
     assert data[1]["repo_root"] is None
-    # One batched read; the big file through its windows, the others whole.
-    reads = remote.box.reads()
-    assert len(reads) == 1
-    assert sorted(word[:2] for word in reads[0]) == ["p:", "w:", "w:", "w:"]
+    # One batched read of the four files.
+    assert remote.box.reads() == [
+        [
+            str(big),
+            f"{remote.projects}/-proj-one/{UUID_A}.jsonl",
+            f"{remote.projects}/-proj-one/{UUID_B}.jsonl",
+            f"{remote.projects}/-proj-two/{UUID_C}.jsonl",
+        ]
+    ]
 
 
 @posix_box
@@ -1241,9 +1485,9 @@ def test_remote_list_reads_only_changed_files_and_only_those_shown(remote):
     assert second.json() == first.json()
     assert [s["id"] for s in third.json()] == [UUID_A, UUID_B, UUID_C]
     assert remote.box.reads() == [
-        [f"w:{remote.projects}/-proj-one/{UUID_A}.jsonl", f"w:{path_b}"],
+        [f"{remote.projects}/-proj-one/{UUID_A}.jsonl", str(path_b)],
         # the second list read nothing; the third only B (changed) and C (now shown)
-        [f"w:{path_b}", f"w:{remote.projects}/-proj-two/{UUID_C}.jsonl"],
+        [str(path_b), f"{remote.projects}/-proj-two/{UUID_C}.jsonl"],
     ]
 
 
@@ -1259,7 +1503,7 @@ def test_remote_since_days_is_applied_before_reading(remote, monkeypatch):
     )
 
     assert [s["id"] for s in resp.json()] == [UUID_A]
-    assert remote.box.reads() == [[f"w:{remote.projects}/-proj-one/{UUID_A}.jsonl"]]
+    assert remote.box.reads() == [[f"{remote.projects}/-proj-one/{UUID_A}.jsonl"]]
 
 
 def _remote_session(remote: _Remote, cwd: Path, title: str = "Remote Work") -> None:
@@ -1292,18 +1536,18 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
         "window": window,
         "already_open": False,
     }
-    target = f"repo:{window}"
     color = tmux_module._tmux_color_for_session("repo")
     assert calls_after_first == [
         ["has-session", "-t", "=repo"],
         ["new-session", "-d", "-s", "repo", "-c", str(repo)],
         ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"],
         ["set-option", "-t", "repo", "status-style", f"bg={color},fg=colour231"],
-        ["list-windows", "-t", "repo", "-F", "#{window_name}"],
-        ["new-window", "-t", "repo", "-n", window, "-c", str(sub)],
-        ["send-keys", "-t", target, "-l", f"claude --resume {UUID_A}"],
-        ["send-keys", "-t", target, "Enter"],
-        ["select-window", "-t", target],
+        ["list-windows", "-t", "repo", "-F", claude_api._WINDOW_FORMAT],
+        ["new-window", "-P", "-F", "#{window_id}", "-t", "repo", "-n", window, "-c", str(sub)],
+        ["set-option", "-w", "-t", "@0", claude_api.CLAUDE_ID_OPTION, UUID_A],
+        ["send-keys", "-t", "@0", "-l", f"claude --resume {UUID_A}"],
+        ["send-keys", "-t", "@0", "Enter"],
+        ["select-window", "-t", "@0"],
     ]
     assert remote.created == [
         {
@@ -1322,8 +1566,8 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
     assert second.json()["already_open"] is True
     assert remote.box.tmux.calls[len(calls_after_first) :] == [
         ["has-session", "-t", "=repo"],
-        ["list-windows", "-t", "repo", "-F", "#{window_name}"],
-        ["select-window", "-t", target],
+        ["list-windows", "-t", "repo", "-F", claude_api._WINDOW_FORMAT],
+        ["select-window", "-t", "@0"],
     ]
     assert len(remote.created) == 1
 
@@ -1409,12 +1653,14 @@ def test_an_unreachable_box_is_unreachable(remote):
 
 
 @posix_box
-def test_a_box_without_gnu_find_is_invalid(tmp_path, monkeypatch):
-    """A ``find`` without ``-printf`` (busybox, BSD) refuses the listing."""
+@pytest.mark.parametrize("tool", ["find", "tac"])
+def test_a_box_without_gnu_find_or_tac_is_invalid(tmp_path, monkeypatch, tool):
+    """A ``find`` without ``-printf`` or a ``tac`` without ``-b`` (busybox, BSD)
+    refuses the listing."""
     stub = tmp_path / "stub-bin"
     stub.mkdir()
-    (stub / "find").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    (stub / "find").chmod(0o755)
+    (stub / tool).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (stub / tool).chmod(0o755)
     env = _remote_env(tmp_path, monkeypatch, path=f"{stub}:{os.environ['PATH']}")
     try:
         _build_corpus(env.projects.parent)
@@ -1424,7 +1670,219 @@ def test_a_box_without_gnu_find_is_invalid(tmp_path, monkeypatch):
         env.box.close()
     assert resp.status_code == 400
     assert resp.json() == {
-        "detail": "this box has no GNU find; Claude sessions can't be read here",
+        "detail": "this box has no GNU find or tac; Claude sessions can't be read here",
         "reason": "invalid",
     }
     assert env.box.reads() == []
+
+
+# --------------------------------------------------------------------------- #
+# One title rule on both boxes
+# --------------------------------------------------------------------------- #
+
+BOTH_BOXES = ["local", pytest.param("remote", marks=posix_box)]
+
+
+def _session_on(box: str, request, tmp_path, monkeypatch, body: bytes) -> dict:
+    """The session the box's reader makes of a transcript ``body`` (id ``UUID_A``)."""
+    if box == "local":
+        _transcript(tmp_path, monkeypatch, body)
+        info = scanner.get_claude_session(UUID_A)
+        assert info is not None
+        return {"title": info.title, "cwd": info.cwd, "last_prompt": info.last_prompt}
+    remote = request.getfixturevalue("remote")
+    path = remote.projects / "-w" / f"{UUID_A}.jsonl"
+    path.parent.mkdir()
+    path.write_bytes(body)
+    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    assert resp.status_code == 200
+    data = resp.json()
+    assert len(data) == 1
+    return data[0]
+
+
+@pytest.mark.parametrize("box", BOTH_BOXES)
+def test_a_title_5_mb_before_the_end_of_a_20_mb_transcript_is_shown(
+    box, request, tmp_path, monkeypatch
+):
+    """Regression (F1): only the last 1 MB was read for titles, so a session read in
+    the middle of a long turn (6 MB between two title lines was measured) showed its
+    AI title, or its first prompt, instead of its /rename title."""
+    body = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "auto"})
+    body += _filler_line(1000) * 15_000
+    body += _line({"type": "custom-title", "customTitle": "renamed"})
+    body += _filler_line(1000) * 5_000
+    assert len(body) > 20_000_000
+
+    session = _session_on(box, request, tmp_path, monkeypatch, body)
+
+    assert session["title"] == "renamed"
+    assert session["cwd"] == "/w"
+
+
+@pytest.mark.parametrize("box", BOTH_BOXES)
+def test_a_title_type_inside_a_line_does_not_count(box, request, tmp_path, monkeypatch):
+    """Two later lines carry ``"type":"ai-title"`` but do not start with it: one in a
+    tool output's string, one as a later key (JSON keeps the last, so the line parses
+    as an AI title). Neither is a title line; REAL stays."""
+    body = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "REAL"})
+    body += _line({"type": "user", "toolUseResult": '{"type":"ai-title","aiTitle":"FAKE 1"}'})
+    body += b'{"parentUuid":"p","type":"ai-title","aiTitle":"FAKE 2"}\n'
+
+    session = _session_on(box, request, tmp_path, monkeypatch, body)
+
+    assert session["title"] == "REAL"
+
+
+@pytest.mark.parametrize("box", BOTH_BOXES)
+def test_a_title_line_longer_than_the_limit_does_not_count(box, request, tmp_path, monkeypatch):
+    body = _line(_HEADER) + _line({"type": "custom-title", "customTitle": "short"})
+    body += _line({"type": "custom-title", "customTitle": "L" * scanner.TITLE_LINE_MAX})
+
+    session = _session_on(box, request, tmp_path, monkeypatch, body)
+
+    assert session["title"] == "short"
+
+
+@pytest.mark.parametrize("box", BOTH_BOXES)
+def test_a_file_shorter_than_the_head_keeps_its_unended_last_line_out(
+    box, request, tmp_path, monkeypatch
+):
+    """The last line, still being written (no newline yet), never counts, even whole."""
+    body = _line(_HEADER) + _line({"type": "ai-title", "aiTitle": "done"})
+    body += _line({"type": "last-prompt", "lastPrompt": "lp"}) + _filler_line(100)
+    body += b'{"type":"custom-title","customTitle":"unended"}'
+    assert len(body) < HEAD
+
+    session = _session_on(box, request, tmp_path, monkeypatch, body)
+
+    assert session["title"] == "done"
+    assert session["last_prompt"] == "lp"
+
+
+# --------------------------------------------------------------------------- #
+# A remote box's failures, and its window identity
+# --------------------------------------------------------------------------- #
+
+
+@posix_box
+@pytest.mark.parametrize("how", ["cut", "status"])
+def test_a_cut_read_answer_caches_nothing_and_fails(remote, how):
+    """Regression (F4): the read's exit status and its ``end`` frame were never
+    checked, so a cut answer was parsed and cached as if complete."""
+    _build_corpus(remote.projects.parent)
+    url = f"/api/v1/claude/sessions?box={REMOTE_BOX}"
+    if how == "cut":
+        remote.box.cut.add(scanner.REMOTE_READ_SCRIPT)
+    else:
+        remote.box.status_of[scanner.REMOTE_READ_SCRIPT] = 1
+
+    failed = remote.client.get(url, headers=_headers())
+    remote.box.cut.clear()
+    remote.box.status_of.clear()
+    after = remote.client.get(url, headers=_headers())
+
+    assert failed.status_code == 502
+    assert failed.json() == {
+        "detail": f"could not read the Claude sessions on {REMOTE_BOX}",
+        "reason": "unreachable",
+    }
+    assert [s["title"] for s in after.json()] == [
+        "Title A FINAL",
+        "only last B",
+        "the only prompt C",
+    ]
+    # Nothing of the failed read was kept: the next list read all three again.
+    assert [len(paths) for paths in remote.box.reads()] == [3, 3]
+
+
+@posix_box
+def test_a_failing_listing_is_unreachable(remote):
+    """Regression (F5): a listing that failed for any reason but "no GNU find" was
+    shown as "no Claude sessions"."""
+    _build_corpus(remote.projects.parent)
+    remote.box.status_of[scanner.REMOTE_LIST_SCRIPT] = 1
+
+    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+
+    assert resp.status_code == 502
+    assert resp.json() == {
+        "detail": f"could not list the Claude sessions on {REMOTE_BOX}",
+        "reason": "unreachable",
+    }
+    assert remote.box.reads() == []
+
+
+@posix_box
+def test_a_failing_repo_root_command_caches_nothing(remote, tmp_path):
+    """Regression (F5): a failed repo-root command cached "no repo" for every cwd it
+    asked about, for the life of the process."""
+    repo = tmp_path / "remote-home" / "repo"
+    (repo / ".git").mkdir(parents=True)
+    _remote_session(remote, repo)
+    url = f"/api/v1/claude/sessions?box={REMOTE_BOX}"
+    remote.box.status_of[scanner.REMOTE_GIT_ROOT_SCRIPT] = 1
+
+    failed = remote.client.get(url, headers=_headers())
+    remote.box.status_of.clear()
+    after = remote.client.get(url, headers=_headers())
+
+    assert failed.status_code == 502
+    assert failed.json()["reason"] == "unreachable"
+    assert scanner._REMOTE_GIT_ROOT_CACHE[(REMOTE_BOX, str(repo))] == str(repo)
+    assert [s["repo_root"] for s in after.json()] == [str(repo)]
+
+
+@posix_box
+def test_a_symlinked_projects_folder_is_listed(remote, tmp_path):
+    """Regression (F3): ``find "$base"`` does not follow a symlink given as its
+    start, so a projects folder moved to another disk and linked listed nothing."""
+    moved = tmp_path / "other-disk" / "projects"
+    moved.mkdir(parents=True)
+    remote.projects.rmdir()
+    make_symlink(remote.projects, moved, target_is_directory=True)
+    _build_corpus(moved.parent)
+
+    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+
+    assert resp.status_code == 200
+    assert [s["id"] for s in resp.json()] == [UUID_A, UUID_B, UUID_C]
+
+
+@posix_box
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads any file")
+def test_an_unreadable_remote_transcript_is_dropped(remote):
+    """Regression (F6): a transcript that could not be read became a row titled
+    "(untitled session)" with no cwd; the local reader drops it, and so does this."""
+    _build_corpus(remote.projects.parent)
+    locked = remote.projects / "-proj-one" / f"{UUID_B}.jsonl"
+    locked.chmod(0)
+    try:
+        resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    finally:
+        locked.chmod(0o600)
+
+    assert resp.status_code == 200
+    assert [s["id"] for s in resp.json()] == [UUID_A, UUID_C]
+
+
+@posix_box
+def test_remote_open_twice_with_the_title_changed_between_gives_one_window(remote, tmp_path):
+    repo = tmp_path / "remote-home" / "repo"
+    (repo / ".git").mkdir(parents=True)
+    _remote_session(remote, repo, title="First Title")
+    url = f"/api/v1/claude/sessions/{UUID_A}/open"
+    body = {"box": REMOTE_BOX}
+
+    first = remote.client.post(url, json=body, headers=_headers()).json()
+    transcript = remote.projects / "-work" / f"{UUID_A}.jsonl"
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(_dumps({"type": "ai-title", "aiTitle": "A New Title"}) + "\n")
+    second = remote.client.post(url, json=body, headers=_headers()).json()
+
+    assert first["window"] == "cl-first-titl-aaaa"
+    assert second["already_open"] is True
+    assert second["window"] == "cl-first-titl-aaaa"
+    assert remote.box.tmux.windows("repo") == [("cl-first-titl-aaaa", UUID_A)]
+    typed = [c[-1] for c in remote.box.tmux.calls if c[0] == "send-keys" and "-l" in c]
+    assert typed == [f"claude --resume {UUID_A}"]

@@ -6,23 +6,32 @@ Claude Code streams every conversation to
 module reads those files to power the sshler "Claude sessions" page, where each
 session can be resumed into its own browser terminal.
 
-A transcript is never read whole (a busy one is gigabytes). It is read as two
-windows: its first ``HEAD_BYTES`` (cwd, version, branch, the first typed prompt)
-and its last ``TAIL_BYTES`` (Claude Code re-appends its ``custom-title``,
-``ai-title`` and ``last-prompt`` lines every few turns, so the newest of each sits
-near the end). A file of ``WHOLE_LIMIT`` bytes or less is read once, whole. A line
-cut by a window's edge is dropped, never parsed. One parser (``_fields_of``) reads
-the lines of both windows for both kinds of box; only where the bytes come from
-differs:
+A transcript is never parsed whole (a busy one is gigabytes). Two things are
+taken from it: its first ``HEAD_BYTES`` (cwd, version, branch, the first typed
+prompt), and its newest title burst. A title line is a whole line that starts with
+one of ``TITLE_PREFIXES`` (``{"type":"custom-title"``, ``{"type":"ai-title"``,
+``{"type":"last-prompt"``) and is at most ``TITLE_LINE_MAX`` bytes. Claude Code
+writes its title lines in bursts, a few lines apart, every few turns, and the
+newest burst holds every title the session has. So the file is read backwards
+from its end: from the newest title line on, title lines are collected while they
+are less than ``BURST_GAP`` lines apart, and reading stops when the first burst
+holding a ``custom-title`` or ``ai-title`` ends (``burst_titles``, the one rule),
+keeping the newest line of each kind. No title
+line is looked for further back than ``SCAN_BYTES`` from the end; without one the
+title falls back to the first typed prompt. A last line not yet ended by a newline
+is never read. One parser (``_fields_of``) reads the head's lines and the burst for
+both kinds of box; only where the bytes come from, and where the rule runs, differs:
 
 * the local box reads them from this file system (``list_claude_sessions``,
   ``get_claude_session``), cached per ``(path, mtime, size)``;
-* a remote box reads them on the box itself over SSH, with POSIX shell and GNU
-  ``find`` and nothing installed (``list_remote_claude_sessions``,
+* a remote box reads them on the box itself over SSH, with POSIX shell, GNU
+  ``find`` and GNU ``tac``, and nothing installed (``list_remote_claude_sessions``,
   ``get_remote_claude_session``): one command lists the transcripts with their
-  mtime and size, one batched command reads the windows of the files not cached,
-  and one finds the repo roots of the cwds not cached. Every value that reaches
-  the box's shell is a quoted word given to a fixed script, never part of its text.
+  mtime and size, one batched command sends the head and the (at most three)
+  burst lines of each file not cached, the rule run on the box by ``tac`` piped to
+  ``awk``, and one finds the repo roots of the cwds not cached. An answer that
+  failed or was cut short is never cached. Every value that reaches the box's
+  shell is a quoted word given to a fixed script, never part of its text.
 """
 
 from __future__ import annotations
@@ -37,15 +46,24 @@ import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 logger = logging.getLogger(__name__)
 
-# The two windows a transcript is read through, and the size up to which it is
-# read once, whole (the two windows together: reading it whole costs no more).
+# The head a transcript's metadata is read from; how far back from the end a title
+# line is looked for at most (a safety cap: the largest measured distance from the
+# end to the newest burst, mid-turn, is about 6 MB); the longest line that counts as
+# a title line; and the gap in lines that ends a burst (two title lines of one burst
+# are at most 3 lines apart, measured on a 1.5 GB transcript).
 HEAD_BYTES = 256 * 1024
-TAIL_BYTES = 1024 * 1024
-WHOLE_LIMIT = HEAD_BYTES + TAIL_BYTES
+SCAN_BYTES = 64 * 1024 * 1024
+TITLE_LINE_MAX = 256 * 1024
+BURST_GAP = 3
+# The block size of the local backwards read.
+_BACK_BLOCK = 64 * 1024
+# The one rule of a title line: a line starting with one of these (Claude Code writes
+# every title line with its type first, without spaces), in the order of the kinds.
+TITLE_PREFIXES = (b'{"type":"custom-title"', b'{"type":"ai-title"', b'{"type":"last-prompt"')
 # Cap on the stored title so a pathological prompt can't bloat the payload.
 _TITLE_MAX = 200
 
@@ -71,7 +89,7 @@ _REMOTE_CACHE: dict[tuple[str, str], tuple[float, int, ClaudeSessionInfo]] = {}
 _REMOTE_GIT_ROOT_CACHE: dict[tuple[str, str], str | None] = {}
 
 # The message of the one failure of a box that cannot be read.
-NO_GNU_FIND = "this box has no GNU find; Claude sessions can't be read here"
+NO_GNU_FIND = "this box has no GNU find or tac; Claude sessions can't be read here"
 
 
 @dataclass(frozen=True)
@@ -89,7 +107,11 @@ class ClaudeSessionInfo:
 
 
 class ClaudeBoxUnreadableError(Exception):
-    """The box lacks the tools the reader needs (POSIX shell and GNU ``find``)."""
+    """The box lacks the tools the reader needs (POSIX shell, GNU ``find`` and ``tac``)."""
+
+
+class ClaudeBoxReadError(Exception):
+    """A command of the reader failed on the box, or its answer was cut short."""
 
 
 def is_valid_session_id(session_id: str) -> bool:
@@ -141,33 +163,97 @@ def _clip_title(value: str) -> str:
     return value[:_TITLE_MAX]
 
 
-def window_lines(head: bytes, tail: bytes | None) -> Iterator[bytes]:
-    """The whole lines of a transcript read as ``head`` and ``tail``, in file order.
+def title_kind(line: bytes) -> int | None:
+    """The kind (an index into ``TITLE_PREFIXES``) of a title line, or None when
+    *line* is not one: it must start with a prefix and be at most ``TITLE_LINE_MAX``
+    bytes. A line that only holds the text of a prefix further in does not count."""
+    if len(line) > TITLE_LINE_MAX:
+        return None
+    for kind, prefix in enumerate(TITLE_PREFIXES):
+        if line.startswith(prefix):
+            return kind
+    return None
 
-    With ``tail`` None, ``head`` is the whole file and every line is given. Else
-    ``head`` is the file's start and ``tail`` its end, apart: the head's last line,
-    cut by its edge, and the tail's first, cut by its edge, are dropped (a head or
-    tail with no newline at all is one cut line and gives nothing).
-    """
-    if tail is None:
-        lines = head.split(b"\n")
-        if lines and lines[-1] == b"":
-            lines.pop()
-        yield from lines
-        return
+
+def head_lines(head: bytes) -> list[bytes]:
+    """The whole lines of a transcript's head: what follows its last newline (a line
+    cut by the head's edge, or the file's last line, not yet ended) is dropped."""
     end = head.rfind(b"\n")
-    if end != -1:
-        yield from head[:end].split(b"\n")
-    start = tail.find(b"\n")
-    if start != -1:
-        rest = tail[start + 1 :].split(b"\n")
-        if rest and rest[-1] == b"":
-            rest.pop()
-        yield from rest
+    return head[:end].split(b"\n") if end != -1 else []
 
 
-# Byte markers that make a line worth JSON-parsing for a title.
-_TITLE_MARKERS = (b'"custom-title"', b'"ai-title"', b'"last-prompt"')
+def burst_titles(lines: Iterable[bytes]) -> list[bytes]:
+    """The title lines of a transcript whose lines are given newest first: the newest
+    of each kind (in kind order), up to the end of its newest burst that holds a
+    ``custom-title`` or an ``ai-title``. A burst is title lines less than
+    ``BURST_GAP`` lines apart. Claude Code appends a lone ``last-prompt`` at the end
+    of a turn; such a burst is passed (its line is still the newest of its kind).
+    Stops taking lines as soon as that burst ends, or once every kind is held."""
+    found: list[bytes | None] = [None] * len(TITLE_PREFIXES)
+    since: int | None = None  # lines since the newest title line seen, once one is
+    for line in lines:
+        kind = title_kind(line)
+        if kind is not None:
+            if found[kind] is None:
+                found[kind] = line
+                if all(found):
+                    break
+            since = 0
+        elif since is not None:
+            since += 1
+            if since >= BURST_GAP:
+                if found[0] is not None or found[1] is not None:
+                    break
+                since = None  # a lone last-prompt: on to the next burst
+    return [line for line in found if line is not None]
+
+
+def scan_window(size: int) -> tuple[int, int, bool]:
+    """Where a file of *size* bytes is read backwards: ``(offset, length, cut)``. The
+    read covers the last ``SCAN_BYTES``; when that starts inside the file it starts
+    one byte earlier and ``cut`` is true, so its first line (cut by the edge, or
+    empty when the byte before is a newline) is dropped."""
+    start = max(0, size - SCAN_BYTES)
+    if start == 0:
+        return 0, size, False
+    return start - 1, size - start + 1, True
+
+
+def lines_backward(handle: BinaryIO, size: int) -> Iterator[bytes]:
+    """The whole lines of the last ``SCAN_BYTES`` of the file *handle* of *size*
+    bytes, newest first, read in ``_BACK_BLOCK`` blocks from the end, and only as far
+    as they are taken. The last piece, not ended by a newline, is never given, nor
+    is a line cut by the read's start. A line longer than ``TITLE_LINE_MAX`` is given
+    as an empty line as soon as that is known, without reading the rest of it."""
+    offset, _, cut = scan_window(size)
+    pos = size
+    pending = b""  # the newest line's part read so far (its start not yet read)
+    ended = False  # past the file's last newline
+    long_line = False  # the pending line was already given (empty: too long)
+    while pos > offset:
+        step = min(_BACK_BLOCK, pos - offset)
+        pos -= step
+        handle.seek(pos)
+        parts = (handle.read(step) + pending).split(b"\n")
+        if not ended:
+            if len(parts) == 1:
+                pending = b""
+                continue
+            parts.pop()  # the last piece, not ended
+            ended = True
+        pending = parts[0]
+        for line in reversed(parts[1:]):
+            if long_line:
+                long_line = False
+                continue
+            yield line
+        if len(pending) > TITLE_LINE_MAX:
+            if not long_line:
+                yield b""
+            long_line = True
+            pending = b""
+    if ended and not cut and not long_line:
+        yield pending
 
 
 @dataclass(frozen=True)
@@ -179,28 +265,20 @@ class _Fields:
     version: str | None
 
 
-def _fields_of(lines: Iterable[bytes]) -> _Fields:
-    """What the transcript's lines say: the first cwd, version and branch, the
-    first typed prompt, and the last of each title line. Title priority mirrors
-    Claude Code's ``/resume`` picker: latest ``customTitle`` (a user ``/rename``)
-    → latest ``aiTitle`` → latest ``lastPrompt`` → first typed user prompt →
-    "(untitled session)".
-
-    Only lines holding a title marker (or, until found, the header metadata and
-    first typed prompt) are JSON-parsed; malformed lines are skipped.
-    """
+def _fields_of(head: Iterable[bytes], titles: Iterable[bytes]) -> _Fields:
+    """What the transcript says: from its *head*'s lines the first cwd, version and
+    branch and the first typed prompt; from its *titles* (its newest burst) the
+    title lines. Title priority mirrors Claude Code's ``/resume`` picker:
+    ``customTitle`` (a user ``/rename``) → ``aiTitle`` → ``lastPrompt`` → first
+    typed user prompt → "(untitled session)". Head lines are JSON-parsed only until
+    the metadata and first prompt are found; malformed lines are skipped."""
     cwd: str | None = None
     version: str | None = None
     git_branch: str | None = None
-    custom_title: str | None = None
-    ai_title: str | None = None
-    last_prompt: str | None = None
     first_prompt: str | None = None
-
-    for raw in lines:
-        need_meta = cwd is None or version is None or git_branch is None or first_prompt is None
-        if not (need_meta or any(marker in raw for marker in _TITLE_MARKERS)):
-            continue
+    for raw in head:
+        if not (cwd is None or version is None or git_branch is None or first_prompt is None):
+            break
         obj = _loads(raw.decode("utf-8", errors="ignore"))
         if obj is None:
             continue
@@ -210,6 +288,22 @@ def _fields_of(lines: Iterable[bytes]) -> _Fields:
             version = obj["version"]
         if git_branch is None and isinstance(obj.get("gitBranch"), str):
             git_branch = obj["gitBranch"]
+        if (
+            first_prompt is None
+            and obj.get("type") == "user"
+            and obj.get("promptSource") == "typed"
+        ):
+            first_prompt = _user_text(obj)
+
+    custom_title: str | None = None
+    ai_title: str | None = None
+    last_prompt: str | None = None
+    for raw in titles:
+        if title_kind(raw) is None:
+            continue
+        obj = _loads(raw.decode("utf-8", errors="ignore"))
+        if obj is None:
+            continue
         obj_type = obj.get("type")
         if obj_type == "custom-title" and isinstance(obj.get("customTitle"), str):
             custom_title = obj["customTitle"]
@@ -217,8 +311,6 @@ def _fields_of(lines: Iterable[bytes]) -> _Fields:
             ai_title = obj["aiTitle"]
         elif obj_type == "last-prompt" and isinstance(obj.get("lastPrompt"), str):
             last_prompt = obj["lastPrompt"]
-        elif first_prompt is None and obj_type == "user" and obj.get("promptSource") == "typed":
-            first_prompt = _user_text(obj)
 
     display = custom_title or ai_title or last_prompt or first_prompt or "(untitled session)"
     return _Fields(
@@ -288,30 +380,39 @@ def _git_root(cwd: str) -> str | None:
     return root
 
 
-def _read_local_windows(path: Path) -> tuple[bytes, bytes | None, float, int] | None:
-    """The head and tail windows of *path* (tail None: the head is the whole file),
-    with the mtime and size they were read at; None when it cannot be read."""
+@dataclass(frozen=True)
+class _Read:
+    """What is taken from one transcript: its head and its newest title burst."""
+
+    head: bytes
+    titles: list[bytes]
+
+    def fields(self) -> _Fields:
+        return _fields_of(head_lines(self.head), self.titles)
+
+
+def _read_local(path: Path) -> tuple[_Read, float, int] | None:
+    """The head and newest title burst of *path*, with the mtime and size they were
+    read at (nothing past that size is read); None when it cannot be read."""
     try:
         with path.open("rb") as handle:
             stat = os.fstat(handle.fileno())
             size = stat.st_size
-            if size <= WHOLE_LIMIT:
-                return handle.read(WHOLE_LIMIT), None, stat.st_mtime, size
-            head = handle.read(HEAD_BYTES)
-            handle.seek(size - TAIL_BYTES)
-            tail = handle.read(TAIL_BYTES)
-            return head, tail, stat.st_mtime, size
+            head = handle.read(min(size, HEAD_BYTES))
+            titles = burst_titles(lines_backward(handle, size))
+            return _Read(head, titles), stat.st_mtime, size
     except OSError:
         return None
 
 
 def _parse_session_file(path: Path) -> ClaudeSessionInfo | None:
-    """Parse one local transcript through its windows, or None if unreadable."""
-    read = _read_local_windows(path)
-    if read is None:
+    """Parse one local transcript through its head and title lines, or None if
+    unreadable."""
+    taken = _read_local(path)
+    if taken is None:
         return None
-    head, tail, mtime, size = read
-    fields = _fields_of(window_lines(head, tail))
+    read, mtime, size = taken
+    fields = read.fields()
     return _info(
         fields,
         session_id=path.stem,
@@ -334,12 +435,9 @@ def _within(path: Path, resolved_base: Path) -> bool:
         return False
 
 
-def _parse_cached(path: Path) -> ClaudeSessionInfo | None:
-    """Parse *path*, reusing the cache when mtime and size are unchanged."""
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
+def _parse_cached(path: Path, stat: os.stat_result) -> ClaudeSessionInfo | None:
+    """Parse *path*, whose ``stat`` the caller took, reusing the cache when mtime and
+    size are unchanged."""
     key = str(path)
     cached = _CACHE.get(key)
     if cached is not None and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
@@ -365,22 +463,22 @@ def list_claude_sessions(
     resolved_base = base.resolve()
     cutoff = time.time() - since_days * 86400 if since_days else None
 
-    listed: list[tuple[float, Path]] = []
+    listed: list[tuple[os.stat_result, Path]] = []
     for path in base.glob("*/*.jsonl"):
         if not _within(path, resolved_base):
             continue
         try:
-            mtime = path.stat().st_mtime
+            stat = path.stat()
         except OSError:
             continue
-        if cutoff is not None and mtime < cutoff:
+        if cutoff is not None and stat.st_mtime < cutoff:
             continue
-        listed.append((mtime, path))
-    listed.sort(key=lambda item: item[0], reverse=True)
+        listed.append((stat, path))
+    listed.sort(key=lambda item: item[0].st_mtime, reverse=True)
 
     infos: list[ClaudeSessionInfo] = []
-    for _, path in listed[: max(0, limit)]:
-        info = _parse_cached(path)
+    for stat, path in listed[: max(0, limit)]:
+        info = _parse_cached(path, stat)
         if info is not None:
             infos.append(info)
     infos.sort(key=lambda item: item.last_active, reverse=True)
@@ -398,7 +496,11 @@ def get_claude_session(session_id: str) -> ClaudeSessionInfo | None:
     for path in base.glob(f"*/{session_id}.jsonl"):
         if not _within(path, resolved_base):
             continue
-        info = _parse_cached(path)
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        info = _parse_cached(path, stat)
         if info is not None:
             return info
     return None
@@ -428,48 +530,88 @@ class CommandRunner(Protocol):
     ) -> _Ran: ...
 
 
-# Limits of the remote commands: the listing, and one batch of windows.
+# Limits of the remote commands: the listing, and one batch of reads.
 LIST_TIMEOUT = 30.0
 READ_TIMEOUT = 120.0
-# Files read per batched command: bounds the size of one command line and of
-# one answer (each file is at most WHOLE_LIMIT bytes).
+# Files read per batched command: bounds the size of one command line and of one
+# answer (each file sends its head and at most three title lines).
 READ_BATCH = 100
 # The status the listing script exits with when the box has no GNU find.
 _NO_GNU_FIND_STATUS = 3
 
-# Lists ``<config-dir>/projects/*/*.jsonl`` (only top-level session files; a
-# symlink is neither followed nor listed). $1 is the frame mark, $2 the name
-# pattern, $3 find's -printf format (built from the mark). Records end in NUL:
-# first the projects folder, then one per transcript. Exits 3 without GNU find.
+# Lists ``<config-dir>/projects/*/*.jsonl`` (only top-level session files; the
+# projects folder may be a symlink, as ``"$base/"`` is followed; a symlink inside
+# it is neither followed nor listed). $1 is the frame mark, $2 the name pattern, $3
+# find's -printf format (built from the mark). Records end in NUL: first the
+# projects folder, then one per transcript. Exits 3 without GNU find or GNU tac
+# (``tac -b``, which busybox lacks, stands for it).
 REMOTE_LIST_SCRIPT = r"""mark=$1
 command -v find >/dev/null 2>&1 || exit 3
 find / -maxdepth 0 -printf '' >/dev/null 2>&1 || exit 3
+command -v tac >/dev/null 2>&1 || exit 3
+tac -b </dev/null >/dev/null 2>&1 || exit 3
 base=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
 printf '%s\tB\t%s\0' "$mark" "$base"
 [ -d "$base" ] || exit 0
-find "$base" -mindepth 2 -maxdepth 2 -type f -name "$2" -printf "$3" 2>/dev/null
+find "$base/" -mindepth 2 -maxdepth 2 -type f -name "$2" -printf "$3" 2>/dev/null
 exit 0
 """
 
-# Reads the windows of each file given after the first three arguments (the frame
-# mark, the head size, the tail size). Each file argument is ``w:<path>`` (read
-# whole) or ``p:<path>`` (head and tail). Each window is preceded by a frame line,
-# a newline then ``<mark> <index> <w|h|t>``; the mark is a random word made for
-# this command, so no file's bytes can hold it.
-REMOTE_READ_SCRIPT = r"""mark=$1; head=$2; tail=$3; shift 3
+# Sends the head and the newest title burst of each file. $1 is the frame mark, $2
+# to $4 the three ``TITLE_PREFIXES`` (in their order), $5 ``TITLE_LINE_MAX``, $6
+# ``SCAN_BYTES``, $7 ``BURST_GAP``; then two words per file: the head's length and
+# the path. Each part is preceded by a frame line, a newline then
+# ``<mark> <index> <h|s>``; the mark is a random word made for this command, so no
+# file's bytes can hold it. A file that is not a readable regular file sends no
+# frame. The answer ends with ``<mark> end``.
+# ``burst_titles`` runs in awk, in bytes (LC_ALL=C), over the file's lines from
+# ``tac`` (which reads a file backwards; it stops when awk exits). tac joins a last
+# piece not ended by a newline to the line before it, so when the file does not end
+# in a newline the first line awk reads is dropped. awk stops past ``SCAN_BYTES``.
+REMOTE_READ_SCRIPT = r"""mark=$1; c=$2; a=$3; l=$4; max=$5; cap=$6; gap=$7; shift 7
 i=0
-for f do
-    case $f in
-        w:*)
-            printf '\n%s %s w\n' "$mark" "$i"
-            cat -- "${f#w:}" 2>/dev/null ;;
-        p:*)
-            printf '\n%s %s h\n' "$mark" "$i"
-            dd if="${f#p:}" bs="$head" count=1 2>/dev/null
-            printf '\n%s %s t\n' "$mark" "$i"
-            tail -c "$tail" -- "${f#p:}" 2>/dev/null ;;
-    esac
+while [ $# -ge 2 ]; do
+    if [ -f "$2" ] && [ -r "$2" ]; then
+        printf '\n%s %s h\n' "$mark" "$i"
+        head -c "$1" -- "$2" 2>/dev/null
+        printf '\n%s %s s\n' "$mark" "$i"
+        case $(tail -c 1 -- "$2" 2>/dev/null | od -An -tx1) in
+            *0a*) skip=0 ;;
+            *) skip=1 ;;
+        esac
+        tac -- "$2" 2>/dev/null |
+            LC_ALL=C awk -v skip="$skip" -v max="$max" -v cap="$cap" -v gap="$gap" \
+                -v c="$c" -v a="$a" -v l="$l" '
+                { used += length($0) + 1 }
+                used > cap { exit }
+                NR <= skip { next }
+                {
+                    k = ""
+                    if (length($0) <= max) {
+                        if (index($0, c) == 1) k = "c"
+                        else if (index($0, a) == 1) k = "a"
+                        else if (index($0, l) == 1) k = "l"
+                    }
+                    if (k != "") {
+                        if (k == "c" && kc == "") kc = $0
+                        if (k == "a" && ka == "") ka = $0
+                        if (k == "l" && kl == "") kl = $0
+                        if (kc != "" && ka != "" && kl != "") exit
+                        since = 0
+                        seen = 1
+                    } else if (seen && ++since >= gap) {
+                        if (kc != "" || ka != "") exit
+                        seen = 0
+                    }
+                }
+                END {
+                    if (kc != "") print kc
+                    if (ka != "") print ka
+                    if (kl != "") print kl
+                }'
+    fi
     i=$((i + 1))
+    shift 2
 done
 printf '\n%s end\n' "$mark"
 """
@@ -491,6 +633,7 @@ for c do
     done
     i=$((i + 1))
 done
+exit 0
 """
 
 
@@ -549,34 +692,48 @@ def parse_listing(output: str, mark: str) -> list[_Listed]:
     return listed
 
 
-def parse_windows(output: str, mark: str, count: int) -> list[tuple[bytes, bytes | None] | None]:
-    """The windows of each of *count* files from the output of ``REMOTE_READ_SCRIPT``
-    (None for a file with no frame in it)."""
-    found: list[dict[str, bytes]] = [{} for _ in range(count)]
+def _read_words(item: _Listed) -> list[str]:
+    """The two words ``REMOTE_READ_SCRIPT`` takes for *item*: its head's length (from
+    its listed size) and its path."""
+    return [str(min(item.size, HEAD_BYTES)), item.path]
+
+
+def parse_reads(output: str, mark: str, listed: Sequence[_Listed]) -> list[_Read | None]:
+    """What ``REMOTE_READ_SCRIPT`` sent for each of *listed*, in order: None for a file
+    it could not read (no head frame, or an empty head for a file listed as not
+    empty). Raises ``ClaudeBoxReadError`` when the answer has no ``end`` frame: it
+    was cut short."""
+    found: list[dict[str, bytes]] = [{} for _ in listed]
     pieces = output.split(f"\n{mark} ")
+    ended = False
     for piece in pieces[1:]:
         header, _, content = piece.partition("\n")
+        if header == "end":
+            ended = True
+            continue
         words = header.split(" ")
-        if len(words) != 2 or words[1] not in ("w", "h", "t"):
+        if len(words) != 2 or words[1] not in ("h", "s"):
             continue
         try:
             index = int(words[0])
         except ValueError:
             continue
-        if 0 <= index < count:
+        if 0 <= index < len(listed):
             found[index][words[1]] = content.encode("utf-8")
-    windows: list[tuple[bytes, bytes | None] | None] = []
-    for frames in found:
-        if "w" in frames:
-            windows.append((frames["w"], None))
-        elif "h" in frames and "t" in frames:
-            windows.append((frames["h"], frames["t"]))
-        else:
-            windows.append(None)
-    return windows
+    if not ended:
+        raise ClaudeBoxReadError("the box's answer was cut short")
+    reads: list[_Read | None] = []
+    for item, frames in zip(listed, found, strict=True):
+        head = frames.get("h")
+        if head is None or "s" not in frames or (not head and item.size > 0):
+            reads.append(None)
+            continue
+        titles = [line for line in frames["s"].split(b"\n") if title_kind(line) is not None]
+        reads.append(_Read(head, titles))
+    return reads
 
 
-async def _remote_listing(runner: CommandRunner, pattern: str) -> list[_Listed]:
+async def _remote_listing(runner: CommandRunner, box: str, pattern: str) -> list[_Listed]:
     mark = _mark()
     ran = await runner.run(
         ["sh", "-c", REMOTE_LIST_SCRIPT, "sh", mark, pattern, f"{mark}\\tF\\t%T@\\t%s\\t%P\\0"],
@@ -586,25 +743,39 @@ async def _remote_listing(runner: CommandRunner, pattern: str) -> list[_Listed]:
     )
     if ran.status == _NO_GNU_FIND_STATUS:
         raise ClaudeBoxUnreadableError(NO_GNU_FIND)
+    if ran.status != 0:
+        raise ClaudeBoxReadError(f"could not list the Claude sessions on {box}")
     return parse_listing(ran.output, mark)
 
 
-async def _read_remote_windows(
-    runner: CommandRunner, files: Sequence[_Listed]
-) -> list[tuple[bytes, bytes | None] | None]:
-    windows: list[tuple[bytes, bytes | None] | None] = []
+async def _read_remote(
+    runner: CommandRunner, box: str, files: Sequence[_Listed]
+) -> list[_Read | None]:
+    """The reads of *files*, in batched commands. A batch counts only when it exited
+    0 and its answer ended; else ``ClaudeBoxReadError`` is raised and nothing of any
+    batch is kept."""
+    prefixes = [prefix.decode("ascii") for prefix in TITLE_PREFIXES]
+    reads: list[_Read | None] = []
     for start in range(0, len(files), READ_BATCH):
         batch = files[start : start + READ_BATCH]
         mark = _mark()
-        words = ["sh", "-c", REMOTE_READ_SCRIPT, "sh", mark, str(HEAD_BYTES), str(TAIL_BYTES)]
-        words += [f"{'w' if item.size <= WHOLE_LIMIT else 'p'}:{item.path}" for item in batch]
+        words = ["sh", "-c", REMOTE_READ_SCRIPT, "sh", mark, *prefixes]
+        words += [str(TITLE_LINE_MAX), str(SCAN_BYTES), str(BURST_GAP)]
+        for item in batch:
+            words += _read_words(item)
         ran = await runner.run(words, folder=None, timeout=READ_TIMEOUT, program="sh")
-        windows += parse_windows(ran.output, mark, len(batch))
-    return windows
+        if ran.status != 0:
+            raise ClaudeBoxReadError(f"could not read the Claude sessions on {box}")
+        try:
+            reads += parse_reads(ran.output, mark, batch)
+        except ClaudeBoxReadError as exc:
+            raise ClaudeBoxReadError(f"could not read the Claude sessions on {box}") from exc
+    return reads
 
 
 async def _remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]) -> None:
-    """Find the repo root of each cwd not yet cached for *box*, in one command."""
+    """Find the repo root of each cwd not yet cached for *box*, in one command. A
+    command that failed caches nothing and raises ``ClaudeBoxReadError``."""
     asked = sorted({cwd for cwd in cwds if (box, cwd) not in _REMOTE_GIT_ROOT_CACHE})
     if not asked:
         return
@@ -619,6 +790,8 @@ async def _remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]
             timeout=LIST_TIMEOUT,
             program="sh",
         )
+        if ran.status != 0:
+            raise ClaudeBoxReadError(f"could not find the repo roots on {box}")
         for fields in _records(ran.output, mark):
             if len(fields) < 2:
                 continue
@@ -632,22 +805,23 @@ async def _remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]
         _REMOTE_GIT_ROOT_CACHE[(box, cwd)] = roots.get(cwd)
 
 
+def _remote_cached(box: str, item: _Listed) -> ClaudeSessionInfo | None:
+    """The cached session of *item*, when its mtime and size are unchanged."""
+    cached = _REMOTE_CACHE.get((box, item.path))
+    if cached is None or cached[0] != item.mtime or cached[1] != item.size:
+        return None
+    return cached[2]
+
+
 async def _remote_infos(
     runner: CommandRunner, box: str, listed: Sequence[_Listed]
 ) -> list[ClaudeSessionInfo]:
     """The sessions of *listed*, read through the cache: only the files whose mtime
     or size changed are read, in batched commands."""
-    fresh: list[_Listed] = []
-    for item in listed:
-        cached = _REMOTE_CACHE.get((box, item.path))
-        if cached is None or cached[0] != item.mtime or cached[1] != item.size:
-            fresh.append(item)
+    fresh = [item for item in listed if _remote_cached(box, item) is None]
     if fresh:
-        windows = await _read_remote_windows(runner, fresh)
-        parsed: list[tuple[_Listed, _Fields]] = []
-        for item, window in zip(fresh, windows, strict=True):
-            if window is not None:
-                parsed.append((item, _fields_of(window_lines(*window))))
+        reads = await _read_remote(runner, box, fresh)
+        parsed = [(item, read.fields()) for item, read in zip(fresh, reads, strict=True) if read]
         await _remote_git_roots(runner, box, (fields.cwd for _, fields in parsed if fields.cwd))
         for item, fields in parsed:
             info = _info(
@@ -661,9 +835,9 @@ async def _remote_infos(
             _REMOTE_CACHE[(box, item.path)] = (item.mtime, item.size, info)
     infos: list[ClaudeSessionInfo] = []
     for item in listed:
-        cached = _REMOTE_CACHE.get((box, item.path))
-        if cached is not None and cached[0] == item.mtime and cached[1] == item.size:
-            infos.append(cached[2])
+        hit = _remote_cached(box, item)
+        if hit is not None:
+            infos.append(hit)
     return infos
 
 
@@ -673,8 +847,8 @@ async def list_remote_claude_sessions(
     """The sessions of the remote *box*, most recently active first, read on the box
     through *runner*. *since_days* and *limit* are applied to the listing, so only
     the transcripts shown are read. Raises ``ClaudeBoxUnreadableError`` when the box has
-    no GNU find."""
-    listed = await _remote_listing(runner, "*.jsonl")
+    no GNU find, ``ClaudeBoxReadError`` when a command failed or was cut short."""
+    listed = await _remote_listing(runner, box, "*.jsonl")
     if since_days:
         cutoff = time.time() - since_days * 86400
         listed = [item for item in listed if item.mtime >= cutoff]
@@ -689,6 +863,6 @@ async def get_remote_claude_session(
     UUID: then nothing is run)."""
     if not is_valid_session_id(session_id):
         return None
-    listed = await _remote_listing(runner, f"{session_id}.jsonl")
+    listed = await _remote_listing(runner, box, f"{session_id}.jsonl")
     infos = await _remote_infos(runner, box, listed[:1])
     return infos[0] if infos else None
