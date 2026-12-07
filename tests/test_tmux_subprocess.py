@@ -323,7 +323,7 @@ def test_claude_open_returns_while_the_new_server_holds_stdout(
 
     started = time.monotonic()
     response = client.post(
-        f"/api/v1/claude/sessions/{CLAUDE_UUID}/open", headers={"X-SSHLER-TOKEN": TOKEN}
+        f"/api/v1/agent-sessions/claude/{CLAUDE_UUID}/open", headers={"X-SSHLER-TOKEN": TOKEN}
     )
     elapsed = time.monotonic() - started
 

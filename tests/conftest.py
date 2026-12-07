@@ -17,8 +17,10 @@ if str(ROOT) not in sys.path:
 from failure_check import failure_body_problem  # noqa: E402
 
 from sshler import (  # noqa: E402
+    agy_sessions,
     artifacts,
     claude_sessions,
+    codex_sessions,
     config_cache,
     rate_limit,
     snapshot,
@@ -92,6 +94,9 @@ def _reset_process_globals() -> None:
     artifacts.clear_page_cache()
     claude_sessions._CACHE.clear()
     claude_sessions._GIT_ROOT_CACHE.clear()
+    codex_sessions._HEAD_CACHE.clear()
+    codex_sessions._INDEX_CACHE.clear()
+    agy_sessions._CACHE.clear()
     snapshot._recovery_sessions.clear()
     api_dependencies._CONNECT_FAIL_CACHE.clear()
     ssh_pool._global_pool = None

@@ -20,10 +20,10 @@ import yaml
 from fastapi.testclient import TestClient
 from platform_support import make_symlink
 
+from sshler import agy_sessions, codex_sessions, ssh_pool, state
 from sshler import claude_sessions as scanner
-from sshler import ssh_pool, state
 from sshler import tmux as tmux_module
-from sshler.api import claude_sessions as claude_api
+from sshler.api import agent_sessions as sessions_api
 from sshler.api.box_runner import LocalRunner, Ran, TmuxTimeoutError
 from sshler.api.run_failures import ProgramNotFoundError
 from sshler.ssh_pool import SSHConnectionPool
@@ -46,6 +46,8 @@ def _clear_caches() -> None:
     scanner._GIT_ROOT_CACHE.clear()
     scanner._REMOTE_CACHE.clear()
     scanner._REMOTE_GIT_ROOT_CACHE.clear()
+    codex_sessions.clear_caches()
+    agy_sessions.clear_caches()
 
 
 @pytest.fixture(autouse=True)
@@ -426,11 +428,14 @@ class _FakeTmux:
         self.failing: set[str] = set()
         self._next = 0
 
-    def window(self, session: str, name: str, mark: str = "") -> str:
-        """Add a window (as tmux or an older sshler made it); its id."""
+    def window(self, session: str, name: str, mark: str = "", claude_mark: str = "") -> str:
+        """Add a window (as tmux or an older sshler made it); its id. *mark* is its
+        ``@sshler_session``, *claude_mark* the ``@sshler_claude_id`` of a 1.4.0 build."""
         window_id = f"@{self._next}"
         self._next += 1
-        self.sessions.setdefault(session, []).append({"id": window_id, "name": name, "mark": mark})
+        self.sessions.setdefault(session, []).append(
+            {"id": window_id, "name": name, "mark": mark, "claude_mark": claude_mark}
+        )
         return window_id
 
     def run(self, args: list[str]) -> tuple[int, bytes]:
@@ -446,13 +451,16 @@ class _FakeTmux:
             name = args[args.index("-t") + 1]
             if name not in self.sessions:
                 return 1, b""
-            assert args[args.index("-F") + 1] == claude_api._WINDOW_FORMAT
-            lines = [f"{w['id']}\t{w['mark']}\t{w['name']}\n" for w in self.sessions[name]]
+            assert args[args.index("-F") + 1] == sessions_api._WINDOW_FORMAT
+            lines = [
+                f"{w['id']}\t{w['mark']}\t{w['claude_mark']}\t{w['name']}\n"
+                for w in self.sessions[name]
+            ]
             return 0, "".join(lines).encode()
         if args[0] == "new-window":
             window_id = self.window(args[args.index("-t") + 1], args[args.index("-n") + 1])
             return 0, (f"{window_id}\n" if "-P" in args else "").encode()
-        if args[:2] == ["set-option", "-w"] and args[4] == claude_api.CLAUDE_ID_OPTION:
+        if args[:2] == ["set-option", "-w"] and args[4] == sessions_api.SESSION_OPTION:
             for windows in self.sessions.values():
                 for w in windows:
                     if w["id"] == args[3]:
@@ -500,8 +508,8 @@ def tmux_spy(monkeypatch):
         return None
 
     monkeypatch.setattr(LocalRunner, "tmux", fake_tmux)
-    monkeypatch.setattr(claude_api, "discover_local_sessions", fake_discover)
-    monkeypatch.setattr(claude_api, "record_ts_history", fake_record)
+    monkeypatch.setattr(sessions_api, "discover_local_sessions", fake_discover)
+    monkeypatch.setattr(sessions_api, "record_ts_history", fake_record)
     monkeypatch.setattr(state, "create_or_update_session_async", fake_create)
 
     return {"runs": runs, "created": created, "fake": fake, "history": history}
@@ -544,7 +552,7 @@ def test_open_invalid_id_returns_400(tmp_path, monkeypatch, tmux_spy):
     work.mkdir()
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
-    resp = client.post("/api/v1/claude/sessions/not-a-uuid/open", headers=_headers())
+    resp = client.post("/api/v1/agent-sessions/claude/not-a-uuid/open", headers=_headers())
     assert resp.status_code == 400
     assert tmux_spy["runs"] == []
 
@@ -562,13 +570,15 @@ def test_open_rejects_percent_encoded_newline_id(tmp_path, monkeypatch, tmux_spy
     (work / ".git").mkdir()
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
     for suffix in ("%0A", "%20"):
-        resp = client.post(f"/api/v1/claude/sessions/{UUID_A}{suffix}/open", headers=_headers())
+        resp = client.post(
+            f"/api/v1/agent-sessions/claude/{UUID_A}{suffix}/open", headers=_headers()
+        )
         assert resp.status_code == 400
         assert resp.json()["detail"] == "Invalid Claude session id"
     assert tmux_spy["runs"] == []
     assert tmux_spy["created"] == []
     # Positive control: the same id without the suffix is a real session.
-    ok = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    ok = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
     assert ok.status_code == 200
     assert len(tmux_spy["created"]) == 1
 
@@ -578,7 +588,7 @@ def test_open_unknown_id_returns_404(tmp_path, monkeypatch, tmux_spy):
     work.mkdir()
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_C}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_C}/open", headers=_headers())
     assert resp.status_code == 404
     assert tmux_spy["runs"] == []
 
@@ -589,7 +599,7 @@ def test_open_spawns_and_sends_resume(tmp_path, monkeypatch, tmux_spy):
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
 
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
     assert resp.status_code == 200
     body = resp.json()
     session = body["session_name"]
@@ -608,9 +618,9 @@ def test_open_spawns_and_sends_resume(tmp_path, monkeypatch, tmux_spy):
         ["new-session", "-d", "-s", session, "-c", str(work)],
         ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"],
         ["set-option", "-t", session, "status-style", f"bg={color},fg=colour231"],
-        ["list-windows", "-t", session, "-F", claude_api._WINDOW_FORMAT],
+        ["list-windows", "-t", session, "-F", sessions_api._WINDOW_FORMAT],
         ["new-window", "-P", "-F", "#{window_id}", "-t", session, "-n", window, "-c", str(work)],
-        ["set-option", "-w", "-t", "@0", claude_api.CLAUDE_ID_OPTION, UUID_A],
+        ["set-option", "-w", "-t", "@0", sessions_api.SESSION_OPTION, f"claude:{UUID_A}"],
         ["send-keys", "-t", "@0", "-l", f"claude --resume {UUID_A}"],
         ["send-keys", "-t", "@0", "Enter"],
         ["select-window", "-t", "@0"],
@@ -624,7 +634,7 @@ def test_open_spawns_and_sends_resume(tmp_path, monkeypatch, tmux_spy):
     assert record["box"] == "local"
     assert record["session_name"] == session
     assert record["metadata"]["kind"] == "claude"
-    assert record["metadata"]["claude_session_id"] == UUID_A
+    assert record["metadata"]["session_id"] == UUID_A
     assert record["metadata"]["window"] == window
 
 
@@ -638,7 +648,7 @@ def test_open_resumes_subdir_session_into_repo_root(tmp_path, monkeypatch, tmux_
     sub.mkdir()
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(sub))
 
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
     assert resp.status_code == 200
     body = resp.json()
     session = body["session_name"]
@@ -666,7 +676,7 @@ def test_open_uses_custom_command_template(tmp_path, monkeypatch, tmux_spy):
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
 
     resp = client.post(
-        f"/api/v1/claude/sessions/{UUID_A}/open",
+        f"/api/v1/agent-sessions/claude/{UUID_A}/open",
         headers=_headers(),
         json={"command_template": "claudeee --resume {id} --foo"},
     )
@@ -685,7 +695,7 @@ def test_open_rejects_template_without_id_placeholder(tmp_path, monkeypatch, tmu
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
     resp = client.post(
-        f"/api/v1/claude/sessions/{UUID_A}/open",
+        f"/api/v1/agent-sessions/claude/{UUID_A}/open",
         headers=_headers(),
         json={"command_template": "claude --continue"},
     )
@@ -699,7 +709,7 @@ def test_open_rejects_template_with_control_chars(tmp_path, monkeypatch, tmux_sp
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
     resp = client.post(
-        f"/api/v1/claude/sessions/{UUID_A}/open",
+        f"/api/v1/agent-sessions/claude/{UUID_A}/open",
         headers=_headers(),
         json={"command_template": "claude --resume {id}\nrm -rf ~"},
     )
@@ -728,8 +738,8 @@ def test_open_same_session_distinct_windows_for_same_dir(tmp_path, monkeypatch, 
         ],
     )
 
-    a = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers()).json()
-    b = client.post(f"/api/v1/claude/sessions/{UUID_B}/open", headers=_headers()).json()
+    a = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers()).json()
+    b = client.post(f"/api/v1/agent-sessions/claude/{UUID_B}/open", headers=_headers()).json()
 
     assert a["session_name"] == b["session_name"] == "work"  # same dir session
     assert a["window"] != b["window"]  # distinct windows
@@ -752,12 +762,12 @@ def test_open_reselects_existing_window(tmp_path, monkeypatch, tmux_spy):
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
 
-    first = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers()).json()
+    first = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers()).json()
     session, window = first["session_name"], first["window"]
     assert first["already_open"] is False
     runs_after_first = len(tmux_spy["runs"])
 
-    second = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    second = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
     assert second.status_code == 200
     body = second.json()
     assert body["already_open"] is True
@@ -765,7 +775,7 @@ def test_open_reselects_existing_window(tmp_path, monkeypatch, tmux_spy):
     assert body["window"] == window
     # Selected the existing window; nothing spawned, typed, or persisted.
     assert [args for _, args in tmux_spy["runs"][runs_after_first:]] == [
-        ["list-windows", "-t", session, "-F", claude_api._WINDOW_FORMAT],
+        ["list-windows", "-t", session, "-F", sessions_api._WINDOW_FORMAT],
         ["select-window", "-t", "@0"],
     ]
     assert _typed(tmux_spy["runs"]) == [f"claude --resume {UUID_A}"]
@@ -783,7 +793,7 @@ def test_open_twice_with_the_title_changed_between_gives_one_window(
     work.mkdir()
     (work / ".git").mkdir()
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
-    url = f"/api/v1/claude/sessions/{UUID_A}/open"
+    url = f"/api/v1/agent-sessions/claude/{UUID_A}/open"
 
     first = client.post(url, headers=_headers()).json()
     transcript = tmp_path / "claude" / "projects" / "-work" / f"{UUID_A}.jsonl"
@@ -794,7 +804,7 @@ def test_open_twice_with_the_title_changed_between_gives_one_window(
     assert first["window"] == f"cl-work-sessi-{UUID_A.replace('-', '')[:4]}"
     assert second["already_open"] is True
     assert second["window"] == first["window"]
-    assert tmux_spy["fake"].windows("work") == [(first["window"], UUID_A)]
+    assert tmux_spy["fake"].windows("work") == [(first["window"], f"claude:{UUID_A}")]
     assert _typed(tmux_spy["runs"]) == [f"claude --resume {UUID_A}"]
 
 
@@ -810,7 +820,7 @@ def test_open_selects_and_marks_a_window_an_older_sshler_opened(tmp_path, monkey
     fake.window("work", "cl-old-title-bbbb")  # another session's, by its id suffix
     old = fake.window("work", "cl-old-title-aaaa")
 
-    body = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers()).json()
+    body = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers()).json()
 
     assert body["already_open"] is True
     assert body["window"] == "cl-old-title-aaaa"
@@ -818,10 +828,10 @@ def test_open_selects_and_marks_a_window_an_older_sshler_opened(tmp_path, monkey
     assert fake.windows("work") == [
         ("zsh", ""),
         ("cl-old-title-bbbb", ""),
-        ("cl-old-title-aaaa", UUID_A),
+        ("cl-old-title-aaaa", f"claude:{UUID_A}"),
     ]
     assert [args for _, args in tmux_spy["runs"]][-2:] == [
-        ["set-option", "-w", "-t", "@2", claude_api.CLAUDE_ID_OPTION, UUID_A],
+        ["set-option", "-w", "-t", "@2", sessions_api.SESSION_OPTION, f"claude:{UUID_A}"],
         ["select-window", "-t", "@2"],
     ]
     assert _typed(tmux_spy["runs"]) == []
@@ -852,7 +862,7 @@ def test_open_survives_a_failing_session_setup_command(tmp_path, monkeypatch, tm
 
     monkeypatch.setattr(LocalRunner, "tmux", failing_setup)
 
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
 
     assert resp.status_code == 200
     assert resp.json()["already_open"] is False
@@ -869,7 +879,7 @@ def test_open_fails_when_the_window_list_fails(tmp_path, monkeypatch, tmux_spy):
     tmux_spy["fake"].window("work", "zsh")
     tmux_spy["fake"].failing.add("list-windows")
 
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
 
     assert resp.status_code == 500
     assert resp.json() == {"detail": "tmux list-windows on local failed", "reason": "failed"}
@@ -892,7 +902,7 @@ def test_list_endpoint_returns_sessions_sorted(tmp_path, monkeypatch, tmux_spy):
     _set_mtime(older, BASE_TIME)
     _set_mtime(tmp_path / "claude" / "projects" / "-work" / f"{UUID_A}.jsonl", BASE_TIME + 500)
 
-    resp = client.get("/api/v1/claude/sessions", headers=_headers())
+    resp = client.get("/api/v1/agent-sessions?tool=claude", headers=_headers())
     assert resp.status_code == 200
     data = resp.json()
     assert [s["id"] for s in data] == [UUID_A, UUID_B]
@@ -910,7 +920,7 @@ def test_list_endpoint_forwards_repo_root(tmp_path, monkeypatch, tmux_spy):
     sub.mkdir()
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(sub))
 
-    resp = client.get("/api/v1/claude/sessions", headers=_headers())
+    resp = client.get("/api/v1/agent-sessions?tool=claude", headers=_headers())
     assert resp.status_code == 200
     data = resp.json()
     assert len(data) == 1
@@ -923,7 +933,7 @@ def test_endpoints_require_token(tmp_path, monkeypatch, tmux_spy):
     work.mkdir()
     (work / ".git").mkdir()  # make it its own repo root (repo_root == work)
     client = _make_client(tmp_path, monkeypatch, work_cwd=str(work))
-    resp = client.get("/api/v1/claude/sessions")
+    resp = client.get("/api/v1/agent-sessions?tool=claude")
     assert resp.status_code == 403
 
 
@@ -938,9 +948,9 @@ def test_open_answers_502_when_the_session_list_is_incomplete(tmp_path, monkeypa
     async def incomplete():
         return LiveSessions(frozenset(), complete=False)
 
-    monkeypatch.setattr(claude_api, "discover_local_sessions", incomplete)
+    monkeypatch.setattr(sessions_api, "discover_local_sessions", incomplete)
 
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
     assert resp.status_code == 502
     assert resp.json() == {"detail": "Could not list local tmux sessions", "reason": "unreachable"}
     assert tmux_spy["runs"] == []
@@ -959,10 +969,10 @@ def test_open_seen_session_is_used_even_when_the_list_is_incomplete(
     async def incomplete():
         return LiveSessions(frozenset({"work"}), complete=False)
 
-    monkeypatch.setattr(claude_api, "discover_local_sessions", incomplete)
+    monkeypatch.setattr(sessions_api, "discover_local_sessions", incomplete)
     tmux_spy["fake"].window("work", "zsh")
 
-    resp = client.post(f"/api/v1/claude/sessions/{UUID_A}/open", headers=_headers())
+    resp = client.post(f"/api/v1/agent-sessions/claude/{UUID_A}/open", headers=_headers())
     assert resp.status_code == 200
     assert not any(args[0] == "new-session" for _, args in tmux_spy["runs"])
     assert any(args[0] == "new-window" for _, args in tmux_spy["runs"])
@@ -1284,6 +1294,10 @@ _SCRIPTS = (
     scanner.REMOTE_LIST_SCRIPT,
     scanner.REMOTE_READ_SCRIPT,
     scanner.REMOTE_GIT_ROOT_SCRIPT,
+    codex_sessions.REMOTE_LIST_SCRIPT,
+    codex_sessions.REMOTE_HEAD_SCRIPT,
+    codex_sessions.REMOTE_CAT_SCRIPT,
+    agy_sessions.REMOTE_STAT_SCRIPT,
 )
 
 
@@ -1294,7 +1308,8 @@ class _RemoteBox:
     with their arguments as words, ``test -d`` is answered in Python, tmux by
     ``_FakeTmux``; any other command answers 127. ``commands`` logs every word list.
     ``status_of`` forces the exit status of a script; a script in ``cut`` sends only
-    the first half of its output, as a connection lost part-way would."""
+    the first half of its output, as a connection lost part-way would. SFTP serves
+    this machine's files, as the box's."""
 
     def __init__(self, tmp_path: Path, claude_dir: Path, path: str) -> None:
         self.env = {"PATH": path, "HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(claude_dir)}
@@ -1330,6 +1345,7 @@ class _RemoteBox:
                 server_host_keys=[host_key],
                 authorized_client_keys=str(keys / "authorized_keys"),
                 process_factory=self._answer,
+                sftp_factory=True,  # the box's own file system, for the files copied off it
                 encoding=None,
             )
         )
@@ -1476,7 +1492,9 @@ def test_remote_list_reads_titles_in_priority_order(remote):
     )
     _set_mtime(big, BASE_TIME + 400)
 
-    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    resp = remote.client.get(
+        f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+    )
 
     assert resp.status_code == 200
     data = resp.json()
@@ -1509,7 +1527,7 @@ def test_remote_list_reads_titles_in_priority_order(remote):
 @posix_box
 def test_remote_list_reads_only_changed_files_and_only_those_shown(remote):
     _build_corpus(remote.projects.parent)
-    url = f"/api/v1/claude/sessions?box={REMOTE_BOX}"
+    url = f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}"
 
     first = remote.client.get(url + "&limit=2", headers=_headers())
     second = remote.client.get(url + "&limit=2", headers=_headers())
@@ -1535,7 +1553,7 @@ def test_remote_since_days_is_applied_before_reading(remote, monkeypatch):
     monkeypatch.setattr(_time, "time", lambda: BASE_TIME + 300 + 86400 * 0.5)
 
     resp = remote.client.get(
-        f"/api/v1/claude/sessions?box={REMOTE_BOX}&since_days=0.5", headers=_headers()
+        f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}&since_days=0.5", headers=_headers()
     )
 
     assert [s["id"] for s in resp.json()] == [UUID_A]
@@ -1556,7 +1574,7 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
     sub = repo / "server"
     sub.mkdir()
     _remote_session(remote, sub)
-    url = f"/api/v1/claude/sessions/{UUID_A}/open"
+    url = f"/api/v1/agent-sessions/claude/{UUID_A}/open"
     body = {"box": REMOTE_BOX}
 
     first = remote.client.post(url, json=body, headers=_headers())
@@ -1566,6 +1584,7 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
     assert first.status_code == 200
     window = "cl-remote-wor-aaaa"
     assert first.json() == {
+        "tool": "claude",
         "box": REMOTE_BOX,
         "session_name": "repo",
         "working_directory": str(repo),
@@ -1578,9 +1597,9 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
         ["new-session", "-d", "-s", "repo", "-c", str(repo)],
         ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"],
         ["set-option", "-t", "repo", "status-style", f"bg={color},fg=colour231"],
-        ["list-windows", "-t", "repo", "-F", claude_api._WINDOW_FORMAT],
+        ["list-windows", "-t", "repo", "-F", sessions_api._WINDOW_FORMAT],
         ["new-window", "-P", "-F", "#{window_id}", "-t", "repo", "-n", window, "-c", str(sub)],
-        ["set-option", "-w", "-t", "@0", claude_api.CLAUDE_ID_OPTION, UUID_A],
+        ["set-option", "-w", "-t", "@0", sessions_api.SESSION_OPTION, f"claude:{UUID_A}"],
         ["send-keys", "-t", "@0", "-l", f"claude --resume {UUID_A}"],
         ["send-keys", "-t", "@0", "Enter"],
         ["select-window", "-t", "@0"],
@@ -1592,9 +1611,9 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
             "working_directory": str(repo),
             "metadata": {
                 "kind": "claude",
-                "claude_session_id": UUID_A,
+                "session_id": UUID_A,
                 "window": window,
-                "ai_title": "Remote Work",
+                "title": "Remote Work",
             },
         }
     ]
@@ -1602,7 +1621,7 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
     assert second.json()["already_open"] is True
     assert remote.box.tmux.calls[len(calls_after_first) :] == [
         ["has-session", "-t", "=repo"],
-        ["list-windows", "-t", "repo", "-F", claude_api._WINDOW_FORMAT],
+        ["list-windows", "-t", "repo", "-F", sessions_api._WINDOW_FORMAT],
         ["select-window", "-t", "@0"],
     ]
     assert len(remote.created) == 1
@@ -1612,7 +1631,7 @@ def test_remote_open_opens_the_window_then_only_selects_it(remote, tmp_path):
 def test_remote_open_refuses_a_cwd_that_is_gone(remote, tmp_path):
     _remote_session(remote, tmp_path / "gone")
     resp = remote.client.post(
-        f"/api/v1/claude/sessions/{UUID_A}/open", json={"box": REMOTE_BOX}, headers=_headers()
+        f"/api/v1/agent-sessions/claude/{UUID_A}/open", json={"box": REMOTE_BOX}, headers=_headers()
     )
     assert resp.status_code == 404
     assert resp.json() == {"detail": "Working directory no longer exists", "reason": "not_found"}
@@ -1635,9 +1654,11 @@ def test_hostile_names_reach_the_box_as_words_and_nothing_runs(remote, tmp_path)
         [{**_HEADER, "cwd": str(cwd)}, {"type": "ai-title", "aiTitle": "hostile"}],
     )
 
-    listed = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    listed = remote.client.get(
+        f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+    )
     opened = remote.client.post(
-        f"/api/v1/claude/sessions/{UUID_A}/open", json={"box": REMOTE_BOX}, headers=_headers()
+        f"/api/v1/agent-sessions/claude/{UUID_A}/open", json={"box": REMOTE_BOX}, headers=_headers()
     )
 
     assert listed.status_code == 200
@@ -1660,13 +1681,15 @@ def test_hostile_names_reach_the_box_as_words_and_nothing_runs(remote, tmp_path)
     assert not any("ran" in path.name for path in remote.box.workdir.iterdir())
 
 
-_HISTORY = (claude_api.remote_ts_history_words("s", "/d")[2],)
+_HISTORY = (sessions_api.remote_ts_history_words("s", "/d")[2],)
 
 
 @posix_box
 def test_remote_open_refuses_a_bad_id_before_any_ssh_call(remote):
     resp = remote.client.post(
-        "/api/v1/claude/sessions/not-a-uuid/open", json={"box": REMOTE_BOX}, headers=_headers()
+        "/api/v1/agent-sessions/claude/not-a-uuid/open",
+        json={"box": REMOTE_BOX},
+        headers=_headers(),
     )
     assert resp.status_code == 400
     assert resp.json()["detail"] == "Invalid Claude session id"
@@ -1676,14 +1699,14 @@ def test_remote_open_refuses_a_bad_id_before_any_ssh_call(remote):
 
 @posix_box
 def test_an_unknown_box_is_not_found(remote):
-    resp = remote.client.get("/api/v1/claude/sessions?box=nowhere", headers=_headers())
+    resp = remote.client.get("/api/v1/agent-sessions?tool=claude&box=nowhere", headers=_headers())
     assert resp.status_code == 404
     assert resp.json() == {"detail": "Box not found", "reason": "not_found"}
 
 
 @posix_box
 def test_an_unreachable_box_is_unreachable(remote):
-    resp = remote.client.get("/api/v1/claude/sessions?box=lb-closed", headers=_headers())
+    resp = remote.client.get("/api/v1/agent-sessions?tool=claude&box=lb-closed", headers=_headers())
     assert resp.status_code == 502
     assert resp.json()["reason"] == "unreachable"
 
@@ -1700,7 +1723,9 @@ def test_a_box_without_gnu_find_or_tac_is_invalid(tmp_path, monkeypatch, tool):
     env = _remote_env(tmp_path, monkeypatch, path=f"{stub}:{os.environ['PATH']}")
     try:
         _build_corpus(env.projects.parent)
-        resp = env.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+        resp = env.client.get(
+            f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+        )
     finally:
         env.client.close()
         env.box.close()
@@ -1730,7 +1755,9 @@ def _session_on(box: str, request, tmp_path, monkeypatch, body: bytes) -> dict:
     path = remote.projects / "-w" / f"{UUID_A}.jsonl"
     path.parent.mkdir()
     path.write_bytes(body)
-    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    resp = remote.client.get(
+        f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+    )
     assert resp.status_code == 200
     data = resp.json()
     assert len(data) == 1
@@ -1837,7 +1864,7 @@ def test_a_cut_read_answer_caches_nothing_and_fails(remote, how):
     """Regression (F4): the read's exit status and its ``end`` frame were never
     checked, so a cut answer was parsed and cached as if complete."""
     _build_corpus(remote.projects.parent)
-    url = f"/api/v1/claude/sessions?box={REMOTE_BOX}"
+    url = f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}"
     if how == "cut":
         remote.box.cut.add(scanner.REMOTE_READ_SCRIPT)
     else:
@@ -1869,7 +1896,9 @@ def test_a_failing_listing_is_unreachable(remote):
     _build_corpus(remote.projects.parent)
     remote.box.status_of[scanner.REMOTE_LIST_SCRIPT] = 1
 
-    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    resp = remote.client.get(
+        f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+    )
 
     assert resp.status_code == 502
     assert resp.json() == {
@@ -1886,7 +1915,7 @@ def test_a_failing_repo_root_command_caches_nothing(remote, tmp_path):
     repo = tmp_path / "remote-home" / "repo"
     (repo / ".git").mkdir(parents=True)
     _remote_session(remote, repo)
-    url = f"/api/v1/claude/sessions?box={REMOTE_BOX}"
+    url = f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}"
     remote.box.status_of[scanner.REMOTE_GIT_ROOT_SCRIPT] = 1
 
     failed = remote.client.get(url, headers=_headers())
@@ -1909,7 +1938,9 @@ def test_a_symlinked_projects_folder_is_listed(remote, tmp_path):
     make_symlink(remote.projects, moved, target_is_directory=True)
     _build_corpus(moved.parent)
 
-    resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+    resp = remote.client.get(
+        f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+    )
 
     assert resp.status_code == 200
     assert [s["id"] for s in resp.json()] == [UUID_A, UUID_B, UUID_C]
@@ -1924,7 +1955,9 @@ def test_an_unreadable_remote_transcript_is_dropped(remote):
     locked = remote.projects / "-proj-one" / f"{UUID_B}.jsonl"
     locked.chmod(0)
     try:
-        resp = remote.client.get(f"/api/v1/claude/sessions?box={REMOTE_BOX}", headers=_headers())
+        resp = remote.client.get(
+            f"/api/v1/agent-sessions?tool=claude&box={REMOTE_BOX}", headers=_headers()
+        )
     finally:
         locked.chmod(0o600)
 
@@ -1937,7 +1970,7 @@ def test_remote_open_twice_with_the_title_changed_between_gives_one_window(remot
     repo = tmp_path / "remote-home" / "repo"
     (repo / ".git").mkdir(parents=True)
     _remote_session(remote, repo, title="First Title")
-    url = f"/api/v1/claude/sessions/{UUID_A}/open"
+    url = f"/api/v1/agent-sessions/claude/{UUID_A}/open"
     body = {"box": REMOTE_BOX}
 
     first = remote.client.post(url, json=body, headers=_headers()).json()
@@ -1949,6 +1982,6 @@ def test_remote_open_twice_with_the_title_changed_between_gives_one_window(remot
     assert first["window"] == "cl-first-titl-aaaa"
     assert second["already_open"] is True
     assert second["window"] == "cl-first-titl-aaaa"
-    assert remote.box.tmux.windows("repo") == [("cl-first-titl-aaaa", UUID_A)]
+    assert remote.box.tmux.windows("repo") == [("cl-first-titl-aaaa", f"claude:{UUID_A}")]
     typed = [c[-1] for c in remote.box.tmux.calls if c[0] == "send-keys" and "-l" in c]
     assert typed == [f"claude --resume {UUID_A}"]

@@ -3,8 +3,9 @@
 Claude Code streams every conversation to
 ``<config-dir>/projects/<encoded-cwd>/<session-uuid>.jsonl`` as it runs. Each
 ``.jsonl`` file is one resumable session (``claude --resume <uuid>``). This
-module reads those files to power the sshler "Claude sessions" page, where each
-session can be resumed into its own browser terminal.
+module is the Claude reader of the Sessions page (``agent_sessions``), where each
+session can be resumed into its own browser terminal. It also owns the repo-root
+lookup every reader shares (``git_root``, ``remote_git_roots``).
 
 A transcript is never parsed whole (a busy one is gigabytes). Two things are
 taken from it: its first ``HEAD_BYTES`` (cwd, version, branch, the first typed
@@ -36,17 +37,29 @@ both kinds of box; only where the bytes come from, and where the rule runs, diff
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import posixpath
-import re
-import secrets
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO
+
+from .agent_sessions import (
+    UNTITLED,
+    BoxReadError,
+    BoxUnreadableError,
+    CommandRunner,
+    SessionBox,
+    SessionInfo,
+    clip_title,
+    is_valid_session_id,
+    records,
+)
+from .agent_sessions import mark as new_mark
 
 logger = logging.getLogger(__name__)
 
@@ -64,18 +77,9 @@ _BACK_BLOCK = 64 * 1024
 # The one rule of a title line: a line starting with one of these (Claude Code writes
 # every title line with its type first, without spaces), in the order of the kinds.
 TITLE_PREFIXES = (b'{"type":"custom-title"', b'{"type":"ai-title"', b'{"type":"last-prompt"')
-# Cap on the stored title so a pathological prompt can't bloat the payload.
-_TITLE_MAX = 200
-
-# Strict canonical UUID (Claude session ids / filenames). Used to validate
-# anything that ends up in a shell command (see api/claude_sessions.py).
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-    re.IGNORECASE,
-)
 
 # path -> (mtime, size, info)
-_CACHE: dict[str, tuple[float, int, ClaudeSessionInfo]] = {}
+_CACHE: dict[str, tuple[float, int, SessionInfo]] = {}
 
 # cwd -> git repo root (or None). Many sessions share a cwd, so the upward
 # ``.git`` walk runs once per directory rather than once per transcript.
@@ -83,40 +87,13 @@ _GIT_ROOT_CACHE: dict[str, str | None] = {}
 
 # (box, path) -> (mtime, size, info): a remote transcript is read again only when
 # its mtime or size changed. Lives for the process.
-_REMOTE_CACHE: dict[tuple[str, str], tuple[float, int, ClaudeSessionInfo]] = {}
+_REMOTE_CACHE: dict[tuple[str, str], tuple[float, int, SessionInfo]] = {}
 
 # (box, cwd) -> the repo root of cwd on that box (or None).
 _REMOTE_GIT_ROOT_CACHE: dict[tuple[str, str], str | None] = {}
 
 # The message of the one failure of a box that cannot be read.
 NO_GNU_FIND = "this box has no GNU find or tac; Claude sessions can't be read here"
-
-
-@dataclass(frozen=True)
-class ClaudeSessionInfo:
-    id: str  # session UUID (the .jsonl filename stem)
-    cwd: str  # working directory the session ran in (read from the file)
-    title: str  # human-readable title (custom > ai-title > last-prompt > first prompt)
-    last_prompt: str | None  # most recent user prompt, if recorded
-    last_active: float  # epoch seconds (file mtime)
-    git_branch: str | None
-    version: str | None
-    size_bytes: int
-    project_dir: str  # encoded directory name under projects/
-    repo_root: str | None  # git repo root containing cwd (for /resume-style grouping)
-
-
-class ClaudeBoxUnreadableError(Exception):
-    """The box lacks the tools the reader needs (POSIX shell, GNU ``find`` and ``tac``)."""
-
-
-class ClaudeBoxReadError(Exception):
-    """A command of the reader failed on the box, or its answer was cut short."""
-
-
-def is_valid_session_id(session_id: str) -> bool:
-    """True iff *session_id* is a canonical UUID (safe to interpolate)."""
-    return bool(_UUID_RE.fullmatch(session_id))
 
 
 # --- the one parser ----------------------------------------------------------
@@ -156,11 +133,6 @@ def _user_text(obj: dict) -> str | None:
         joined = " ".join(parts).strip()
         return joined or None
     return None
-
-
-def _clip_title(value: str) -> str:
-    value = value.strip().replace("\n", " ")
-    return value[:_TITLE_MAX]
 
 
 def title_kind(line: bytes) -> int | None:
@@ -320,11 +292,11 @@ def _fields_of(head: Iterable[bytes], titles: Iterable[bytes]) -> _Fields:
         elif obj_type == "last-prompt" and isinstance(obj.get("lastPrompt"), str):
             last_prompt = obj["lastPrompt"]
 
-    display = custom_title or ai_title or last_prompt or first_prompt or "(untitled session)"
+    display = custom_title or ai_title or last_prompt or first_prompt or UNTITLED
     return _Fields(
         cwd=cwd or "",
-        title=_clip_title(display),
-        last_prompt=_clip_title(last_prompt) if last_prompt else None,
+        title=clip_title(display),
+        last_prompt=clip_title(last_prompt) if last_prompt else None,
         git_branch=git_branch,
         version=version,
     )
@@ -338,8 +310,9 @@ def _info(
     mtime: float,
     size: int,
     repo_root: str | None,
-) -> ClaudeSessionInfo:
-    return ClaudeSessionInfo(
+) -> SessionInfo:
+    return SessionInfo(
+        tool="claude",
         id=session_id,
         cwd=fields.cwd,
         title=fields.title,
@@ -363,7 +336,7 @@ def _projects_dir() -> Path:
     return root / "projects"
 
 
-def _git_root(cwd: str) -> str | None:
+def git_root(cwd: str) -> str | None:
     """Return the git repo root containing *cwd*, or None if not in a repo.
 
     Walks up from *cwd* looking for a ``.git`` entry (a directory for a normal
@@ -413,7 +386,7 @@ def _read_local(path: Path) -> tuple[_Read, float, int] | None:
         return None
 
 
-def _parse_session_file(path: Path) -> ClaudeSessionInfo | None:
+def _parse_session_file(path: Path) -> SessionInfo | None:
     """Parse one local transcript through its head and title lines, or None if
     unreadable."""
     taken = _read_local(path)
@@ -427,7 +400,7 @@ def _parse_session_file(path: Path) -> ClaudeSessionInfo | None:
         project_dir=path.parent.name,
         mtime=mtime,
         size=size,
-        repo_root=_git_root(fields.cwd),
+        repo_root=git_root(fields.cwd),
     )
 
 
@@ -443,7 +416,7 @@ def _within(path: Path, resolved_base: Path) -> bool:
         return False
 
 
-def _parse_cached(path: Path, stat: os.stat_result) -> ClaudeSessionInfo | None:
+def _parse_cached(path: Path, stat: os.stat_result) -> SessionInfo | None:
     """Parse *path*, whose ``stat`` the caller took, reusing the cache when mtime and
     size are unchanged."""
     key = str(path)
@@ -457,9 +430,7 @@ def _parse_cached(path: Path, stat: os.stat_result) -> ClaudeSessionInfo | None:
     return info
 
 
-def list_claude_sessions(
-    limit: int = 100, since_days: float | None = None
-) -> list[ClaudeSessionInfo]:
+def list_claude_sessions(limit: int = 100, since_days: float | None = None) -> list[SessionInfo]:
     """Return the local box's sessions across all projects, most-recently-active
     first. *limit* caps the result count; *since_days* drops sessions whose
     transcript hasn't been touched within that many days. Both are applied to the
@@ -484,7 +455,7 @@ def list_claude_sessions(
         listed.append((stat, path))
     listed.sort(key=lambda item: item[0].st_mtime, reverse=True)
 
-    infos: list[ClaudeSessionInfo] = []
+    infos: list[SessionInfo] = []
     for stat, path in listed[: max(0, limit)]:
         info = _parse_cached(path, stat)
         if info is not None:
@@ -493,7 +464,7 @@ def list_claude_sessions(
     return infos
 
 
-def get_claude_session(session_id: str) -> ClaudeSessionInfo | None:
+def get_claude_session(session_id: str) -> SessionInfo | None:
     """Look up a single local session by UUID, or None if not found / invalid id."""
     if not is_valid_session_id(session_id):
         return None
@@ -515,27 +486,6 @@ def get_claude_session(session_id: str) -> ClaudeSessionInfo | None:
 
 
 # --- a remote box ------------------------------------------------------------
-
-
-class _Ran(Protocol):
-    @property
-    def status(self) -> int | None: ...
-
-    @property
-    def output(self) -> str: ...
-
-
-class CommandRunner(Protocol):
-    """What the reader needs of a box's runner (``api.box_runner.BoxRunner``)."""
-
-    async def run(
-        self,
-        words: Sequence[str],
-        *,
-        folder: str | None,
-        timeout: float,
-        program: str | None = None,
-    ) -> _Ran: ...
 
 
 # Limits of the remote commands: the listing, and one batch of reads.
@@ -663,26 +613,11 @@ class _Listed:
     size: int
 
 
-def _mark() -> str:
-    return secrets.token_hex(16)
-
-
-def _records(output: str, mark: str) -> Iterator[list[str]]:
-    """The NUL-ended records of *output* that carry *mark*, each split on tabs after
-    the mark. Anything else the box printed (a login banner, an error line) is
-    skipped: a record is read only from its mark on."""
-    for chunk in output.split("\0"):
-        at = chunk.find(mark + "\t")
-        if at == -1:
-            continue
-        yield chunk[at + len(mark) + 1 :].split("\t")
-
-
 def parse_listing(output: str, mark: str) -> list[_Listed]:
     """The transcripts of a listing made by ``REMOTE_LIST_SCRIPT``."""
     base: str | None = None
     listed: list[_Listed] = []
-    for fields in _records(output, mark):
+    for fields in records(output, mark):
         if fields[0] == "B" and len(fields) >= 2 and base is None:
             base = "\t".join(fields[1:])
             continue
@@ -718,7 +653,7 @@ def _read_words(item: _Listed) -> list[str]:
 def parse_reads(output: str, mark: str, listed: Sequence[_Listed]) -> list[_Read | None]:
     """What ``REMOTE_READ_SCRIPT`` sent for each of *listed*, in order: None for a file
     it could not read (no head frame, or an empty head for a file listed as not
-    empty). Raises ``ClaudeBoxReadError`` when the answer has no ``end`` frame: it
+    empty). Raises ``BoxReadError`` when the answer has no ``end`` frame: it
     was cut short."""
     found: list[dict[str, bytes]] = [{} for _ in listed]
     pieces = output.split(f"\n{mark} ")
@@ -738,7 +673,7 @@ def parse_reads(output: str, mark: str, listed: Sequence[_Listed]) -> list[_Read
         if 0 <= index < len(listed):
             found[index][words[1]] = content.encode("utf-8")
     if not ended:
-        raise ClaudeBoxReadError("the box's answer was cut short")
+        raise BoxReadError("the box's answer was cut short")
     reads: list[_Read | None] = []
     for item, frames in zip(listed, found, strict=True):
         head = frames.get("h")
@@ -751,7 +686,7 @@ def parse_reads(output: str, mark: str, listed: Sequence[_Listed]) -> list[_Read
 
 
 async def _remote_listing(runner: CommandRunner, box: str, pattern: str) -> list[_Listed]:
-    mark = _mark()
+    mark = new_mark()
     ran = await runner.run(
         ["sh", "-c", REMOTE_LIST_SCRIPT, "sh", mark, pattern, f"{mark}\\tF\\t%T@\\t%s\\t%P\\0"],
         folder=None,
@@ -759,9 +694,9 @@ async def _remote_listing(runner: CommandRunner, box: str, pattern: str) -> list
         program="sh",
     )
     if ran.status == _NO_GNU_FIND_STATUS:
-        raise ClaudeBoxUnreadableError(NO_GNU_FIND)
+        raise BoxUnreadableError(NO_GNU_FIND)
     if ran.status != 0:
-        raise ClaudeBoxReadError(f"could not list the Claude sessions on {box}")
+        raise BoxReadError(f"could not list the Claude sessions on {box}")
     return parse_listing(ran.output, mark)
 
 
@@ -769,37 +704,37 @@ async def _read_remote(
     runner: CommandRunner, box: str, files: Sequence[_Listed]
 ) -> list[_Read | None]:
     """The reads of *files*, in batched commands. A batch counts only when it exited
-    0 and its answer ended; else ``ClaudeBoxReadError`` is raised and nothing of any
+    0 and its answer ended; else ``BoxReadError`` is raised and nothing of any
     batch is kept."""
     prefixes = [prefix.decode("ascii") for prefix in TITLE_PREFIXES]
     reads: list[_Read | None] = []
     for start in range(0, len(files), READ_BATCH):
         batch = files[start : start + READ_BATCH]
-        mark = _mark()
+        mark = new_mark()
         words = ["sh", "-c", REMOTE_READ_SCRIPT, "sh", mark, *prefixes]
         words += [str(TITLE_LINE_MAX), str(SCAN_BYTES), str(BURST_GAP)]
         for item in batch:
             words += _read_words(item)
         ran = await runner.run(words, folder=None, timeout=READ_TIMEOUT, program="sh")
         if ran.status != 0:
-            raise ClaudeBoxReadError(f"could not read the Claude sessions on {box}")
+            raise BoxReadError(f"could not read the Claude sessions on {box}")
         try:
             reads += parse_reads(ran.output, mark, batch)
-        except ClaudeBoxReadError as exc:
-            raise ClaudeBoxReadError(f"could not read the Claude sessions on {box}") from exc
+        except BoxReadError as exc:
+            raise BoxReadError(f"could not read the Claude sessions on {box}") from exc
     return reads
 
 
-async def _remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]) -> None:
+async def remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]) -> None:
     """Find the repo root of each cwd not yet cached for *box*, in one command. A
-    command that failed caches nothing and raises ``ClaudeBoxReadError``."""
+    command that failed caches nothing and raises ``BoxReadError``."""
     asked = sorted({cwd for cwd in cwds if (box, cwd) not in _REMOTE_GIT_ROOT_CACHE})
     if not asked:
         return
     absolute = [cwd for cwd in asked if cwd.startswith("/")]
     roots: dict[str, str] = {}
     if absolute:
-        mark = _mark()
+        mark = new_mark()
         normal = [posixpath.normpath(cwd) for cwd in absolute]
         ran = await runner.run(
             ["sh", "-c", REMOTE_GIT_ROOT_SCRIPT, "sh", mark, *normal],
@@ -808,8 +743,8 @@ async def _remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]
             program="sh",
         )
         if ran.status != 0:
-            raise ClaudeBoxReadError(f"could not find the repo roots on {box}")
-        for fields in _records(ran.output, mark):
+            raise BoxReadError(f"could not find the repo roots on {box}")
+        for fields in records(ran.output, mark):
             if len(fields) < 2:
                 continue
             try:
@@ -822,7 +757,12 @@ async def _remote_git_roots(runner: CommandRunner, box: str, cwds: Iterable[str]
         _REMOTE_GIT_ROOT_CACHE[(box, cwd)] = roots.get(cwd)
 
 
-def _remote_cached(box: str, item: _Listed) -> ClaudeSessionInfo | None:
+def remote_repo_root(box: str, cwd: str) -> str | None:
+    """The repo root of *cwd* on *box*, once ``remote_git_roots`` asked for it."""
+    return _REMOTE_GIT_ROOT_CACHE.get((box, cwd)) if cwd else None
+
+
+def _remote_cached(box: str, item: _Listed) -> SessionInfo | None:
     """The cached session of *item*, when its mtime and size are unchanged."""
     cached = _REMOTE_CACHE.get((box, item.path))
     if cached is None or cached[0] != item.mtime or cached[1] != item.size:
@@ -832,14 +772,14 @@ def _remote_cached(box: str, item: _Listed) -> ClaudeSessionInfo | None:
 
 async def _remote_infos(
     runner: CommandRunner, box: str, listed: Sequence[_Listed]
-) -> list[ClaudeSessionInfo]:
+) -> list[SessionInfo]:
     """The sessions of *listed*, read through the cache: only the files whose mtime
     or size changed are read, in batched commands."""
     fresh = [item for item in listed if _remote_cached(box, item) is None]
     if fresh:
         reads = await _read_remote(runner, box, fresh)
         parsed = [(item, read.fields()) for item, read in zip(fresh, reads, strict=True) if read]
-        await _remote_git_roots(runner, box, (fields.cwd for _, fields in parsed if fields.cwd))
+        await remote_git_roots(runner, box, (fields.cwd for _, fields in parsed if fields.cwd))
         for item, fields in parsed:
             info = _info(
                 fields,
@@ -847,10 +787,10 @@ async def _remote_infos(
                 project_dir=item.project_dir,
                 mtime=item.mtime,
                 size=item.size,
-                repo_root=_REMOTE_GIT_ROOT_CACHE.get((box, fields.cwd)) if fields.cwd else None,
+                repo_root=remote_repo_root(box, fields.cwd),
             )
             _REMOTE_CACHE[(box, item.path)] = (item.mtime, item.size, info)
-    infos: list[ClaudeSessionInfo] = []
+    infos: list[SessionInfo] = []
     for item in listed:
         hit = _remote_cached(box, item)
         if hit is not None:
@@ -860,11 +800,11 @@ async def _remote_infos(
 
 async def list_remote_claude_sessions(
     runner: CommandRunner, box: str, limit: int = 100, since_days: float | None = None
-) -> list[ClaudeSessionInfo]:
+) -> list[SessionInfo]:
     """The sessions of the remote *box*, most recently active first, read on the box
     through *runner*. *since_days* and *limit* are applied to the listing, so only
-    the transcripts shown are read. Raises ``ClaudeBoxUnreadableError`` when the box has
-    no GNU find, ``ClaudeBoxReadError`` when a command failed or was cut short."""
+    the transcripts shown are read. Raises ``BoxUnreadableError`` when the box has
+    no GNU find, ``BoxReadError`` when a command failed or was cut short."""
     listed = await _remote_listing(runner, box, "*.jsonl")
     if since_days:
         cutoff = time.time() - since_days * 86400
@@ -875,7 +815,7 @@ async def list_remote_claude_sessions(
 
 async def get_remote_claude_session(
     runner: CommandRunner, box: str, session_id: str
-) -> ClaudeSessionInfo | None:
+) -> SessionInfo | None:
     """The session *session_id* on the remote *box*, or None (not found, or not a
     UUID: then nothing is run)."""
     if not is_valid_session_id(session_id):
@@ -883,3 +823,25 @@ async def get_remote_claude_session(
     listed = await _remote_listing(runner, box, f"{session_id}.jsonl")
     infos = await _remote_infos(runner, box, listed[:1])
     return infos[0] if infos else None
+
+
+class ClaudeReader:
+    """The Claude Code reader of the Sessions page (``agent_sessions.Reader``)."""
+
+    tool = "claude"
+    label = "Claude"
+
+    async def list(
+        self, box: SessionBox, limit: int, since_days: float | None
+    ) -> list[SessionInfo]:
+        if box.runner is None:
+            return await asyncio.to_thread(list_claude_sessions, limit, since_days)
+        return await list_remote_claude_sessions(box.runner, box.name, limit, since_days)
+
+    async def find(self, box: SessionBox, session_id: str) -> SessionInfo | None:
+        if box.runner is None:
+            return await asyncio.to_thread(get_claude_session, session_id)
+        return await get_remote_claude_session(box.runner, box.name, session_id)
+
+
+READER = ClaudeReader()

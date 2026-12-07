@@ -2,11 +2,11 @@
 
 from fastapi import APIRouter, Depends
 
+from .agent_sessions import get_router as agent_sessions_router
 from .archive import get_router as archive_router
 from .artifacts import get_router as artifacts_router
 from .batch import get_router as batch_router
 from .boxes import get_router as boxes_router
-from .claude_sessions import get_router as claude_sessions_router
 from .config import get_router as config_router
 from .dependencies import APIDependencies
 from .diff import get_router as diff_router
@@ -39,7 +39,7 @@ def create_api_router(deps: APIDependencies) -> APIRouter:
     api_router.include_router(batch_router(deps))
     api_router.include_router(config_router(deps))
     api_router.include_router(boxes_router(deps))
-    api_router.include_router(claude_sessions_router(deps))
+    api_router.include_router(agent_sessions_router(deps))
     api_router.include_router(diff_router(deps))
     api_router.include_router(files_router(deps))
     api_router.include_router(git_router(deps))
