@@ -388,14 +388,15 @@ done
 printf '\n%s end\n' "$mark"
 """
 
-# Sends the first line of each file: $1 the frame mark, then one path per file, framed
+# Sends the first line of each file's first $2 bytes (the head the local box reads, so
+# both boxes decide on the same bytes): $1 the frame mark, then one path per file, framed
 # as ``REMOTE_HEAD_SCRIPT`` frames its heads.
-REMOTE_FIRST_LINE_SCRIPT = r"""mark=$1; shift
+REMOTE_FIRST_LINE_SCRIPT = r"""mark=$1; cap=$2; shift 2
 i=0
 for f in "$@"; do
     if [ -f "$f" ] && [ -r "$f" ]; then
         printf '\n%s %s h\n' "$mark" "$i"
-        head -n 1 -- "$f" 2>/dev/null
+        head -c "$cap" -- "$f" 2>/dev/null | head -n 1
     fi
     i=$((i + 1))
 done
@@ -540,7 +541,8 @@ async def _read_kinds(runner: CommandRunner, box: str, files: Sequence[_Listed])
     for start in range(0, len(files), READ_BATCH):
         batch = files[start : start + READ_BATCH]
         frame = mark()
-        words = ["sh", "-c", REMOTE_FIRST_LINE_SCRIPT, "sh", frame, *(i.path for i in batch)]
+        words = ["sh", "-c", REMOTE_FIRST_LINE_SCRIPT, "sh", frame, str(HEAD_BYTES)]
+        words += [item.path for item in batch]
         ran = await runner.run(words, folder=None, timeout=READ_TIMEOUT, program="sh")
         if ran.status != 0:
             raise BoxReadError(f"could not read the Codex sessions on {box}")
@@ -593,7 +595,8 @@ async def _remote_sessions(
         # The first batch is just what the limit still needs (all of it, when every
         # rollout is the user's); later ones are full, as sub-threads came between.
         # First lines are read for the whole batch; heads only for the user threads
-        # the limit still needs, so a thread not shown sends no head.
+        # the limit still needs, in order, so a thread not shown sends no head and a
+        # thread with no head gives its place to the next of the batch, as on the local box.
         size = limit - len(present) if at == 0 else max(limit - len(present), READ_BATCH)
         batch = files[at : at + size]
         at += len(batch)
@@ -601,14 +604,16 @@ async def _remote_sessions(
         if unknown:
             await _read_kinds(runner, box, unknown)
         users = [item for item in batch if _remote_kind(box, item) is False]
-        users = users[: limit - len(present)]
-        fresh = [item for item in users if _remote_cached(box, item) is None]
-        if fresh:
-            await _read_heads(runner, box, fresh)
-        for item in users:
-            head = _remote_cached(box, item)
-            if head is not None:
-                present.append((item, head))
+        while users and len(present) < limit:
+            needed = limit - len(present)
+            take, users = users[:needed], users[needed:]
+            fresh = [item for item in take if _remote_cached(box, item) is None]
+            if fresh:
+                await _read_heads(runner, box, fresh)
+            for item in take:
+                head = _remote_cached(box, item)
+                if head is not None:
+                    present.append((item, head))
     await remote_git_roots(runner, box, _cwds(head for _, head in present))
     return [
         _info(

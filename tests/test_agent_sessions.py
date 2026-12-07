@@ -829,6 +829,46 @@ def test_remote_codex_lists_a_thread_unless_its_source_is_a_subagent(
     assert sent == [CX_SHAPES[name] for name in expected]
 
 
+CX_AFTER_NOID = {
+    "b": "0ccccccc-0000-7000-8000-000000000001",
+    "c": "0ccccccc-0000-7000-8000-000000000002",
+}
+
+
+def _noid_corpus(home: Path, work: Path) -> None:
+    """Newest first: a guardian and a spawned sub-thread (+950, +900), then
+    ``rollout-noid.jsonl`` (+800), whose first line is ``{"x": 1}``: it is no
+    sub-thread, yet gives no session (no id in its content or name), then the user's
+    threads B (+700) and C (+600). At limit 2 the list is B and C on either box."""
+    for name, source, offset in (
+        ("0ccccccc-0000-7000-8000-0000000000a1", {"subagent": {"other": "guardian"}}, 950),
+        ("0ccccccc-0000-7000-8000-0000000000a2", {"subagent": {"thread_spawn": {}}}, 900),
+    ):
+        meta = _sourced_meta(name, str(work), "subagent", source)
+        _rollout(home, "2026/12/06", name, [meta, _message("user", "sub")], BASE_TIME + offset)
+    noid = home / "sessions" / "2026" / "12" / "06" / "rollout-noid.jsonl"
+    noid.write_bytes(b'{"x": 1}\n')
+    os.utime(noid, (BASE_TIME + 800, BASE_TIME + 800))
+    for key, offset in (("b", 700), ("c", 600)):
+        session_id = CX_AFTER_NOID[key]
+        meta = _sourced_meta(session_id, str(work), None, "cli")
+        _rollout(home, "2026/12/06", session_id, [meta, _message("user", key)], BASE_TIME + offset)
+
+
+def test_codex_a_rollout_without_a_session_gives_its_place_to_the_next(local_env, tmp_path):
+    _noid_corpus(local_env / ".codex", _work(tmp_path))
+    resp = _client().get("/api/v1/agent-sessions?tool=codex&limit=2", headers=_headers())
+    assert [row["id"] for row in resp.json()] == [CX_AFTER_NOID["b"], CX_AFTER_NOID["c"]]
+
+
+@posix_box
+def test_remote_codex_a_rollout_without_a_session_gives_its_place_to_the_next(remote, tmp_path):
+    _noid_corpus(_remote_home(remote) / ".codex", _work(tmp_path / "remote-tree"))
+    url = f"/api/v1/agent-sessions?tool=codex&box={REMOTE_BOX}&limit=2"
+    resp = remote.client.get(url, headers=_headers())
+    assert [row["id"] for row in resp.json()] == [CX_AFTER_NOID["b"], CX_AFTER_NOID["c"]]
+
+
 def _agy_ids(data: list[dict]) -> list[str]:
     return [row["id"] for row in data]
 
