@@ -41,6 +41,7 @@ AG_B = "22b07d56-4f4d-45f2-8135-73f114ed9e83"
 AG_C = "cf5e69be-1d0b-4163-ae30-33aa668eacf7"
 AG_D = "ed9fd63d-e78c-40b3-86a4-a229c34c5a3c"
 AG_E = "07b6e9d9-8119-45ba-b937-5c2dae89e111"
+AG_CHILD = "5b0c6f0e-7a2d-4c1e-9f3a-0d8e1b2c3d4e"
 
 BASE_TIME = 1_765_000_000.0
 
@@ -183,12 +184,15 @@ _AGY_TABLE = (
     '`title` text NOT NULL DEFAULT "",`preview` text NOT NULL DEFAULT "",'
     "`step_count` integer NOT NULL DEFAULT 0,`last_modified_time` datetime NOT NULL,"
     '`workspace_uris` text NOT NULL,`status` text NOT NULL DEFAULT "",'
+    '`parent_conversation_id` text NOT NULL DEFAULT "",'
     "PRIMARY KEY (`conversation_id`))"
 )
 
 
-def _agy_row(conversation_id: str, title: str, preview: str, modified: str, uris: str) -> tuple:
-    return (conversation_id, title, preview, 3, modified, uris, "CASCADE_RUN_STATUS_IDLE")
+def _agy_row(
+    conversation_id: str, title: str, preview: str, modified: str, uris: str, parent: str = ""
+) -> tuple:
+    return (conversation_id, title, preview, 3, modified, uris, "CASCADE_RUN_STATUS_IDLE", parent)
 
 
 def _agy_db(folder: Path, work: Path) -> Path:
@@ -197,7 +201,9 @@ def _agy_db(folder: Path, work: Path) -> Path:
 
     Newest first: AG_E (12:50, in the WAL only), AG_A (12:43, title, cwd work),
     AG_B (11:00, no title: its preview; a Windows ``file:///C:/...`` workspace),
-    AG_C (10:00, empty workspace list), AG_D (09:00, workspace not JSON).
+    AG_C (10:00, empty workspace list), AG_D (09:00, workspace not JSON). AG_CHILD
+    (12:45) is a research agent AG_A started (``parent_conversation_id`` AG_A): agy's,
+    not the user's, so never listed.
     """
     folder.mkdir(parents=True, exist_ok=True)
     db = folder / agy_sessions.DB_NAME
@@ -218,13 +224,16 @@ def _agy_db(folder: Path, work: Path) -> Path:
         ),
         _agy_row(AG_C, "Empty", "", "2026-12-06 10:00:00+00:00", "[]"),
         _agy_row(AG_D, "Broken", "", "2026-12-06 09:00:00+00:00", "not json"),
+        _agy_row(
+            AG_CHILD, "Research", "", "2026-12-06 12:45:00+00:00", json.dumps(uri), parent=AG_A
+        ),
     ]
-    connection.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?)", rows)
+    connection.executemany("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)", rows)
     connection.commit()
     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
     connection.execute(
-        "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",
         _agy_row(AG_E, "Only in the WAL", "", "2026-12-06 12:50:00+00:00", json.dumps(uri)),
     )
     connection.commit()
@@ -686,8 +695,15 @@ CX_SUB = [f"0aaaaaaa-0000-7000-8000-{n:012x}" for n in range(1, 6)]
 
 
 def _subagent_meta(session_id: str, cwd: str) -> dict:
+    """A spawned sub-thread's ``session_meta``, shaped as Codex writes it."""
+    return _sourced_meta(session_id, cwd, "subagent", {"subagent": {"thread_spawn": {"depth": 1}}})
+
+
+def _sourced_meta(session_id: str, cwd: str, thread_source: object, source: object) -> dict:
     meta = _meta(session_id, cwd, pad=100)
-    meta["payload"]["thread_source"] = "subagent"
+    if thread_source is not None:
+        meta["payload"]["thread_source"] = thread_source
+    meta["payload"]["source"] = source
     return meta
 
 
@@ -743,3 +759,109 @@ def test_remote_codex_lists_only_the_users_threads(remote, tmp_path, limit, expe
     again = remote.client.get(url, headers=_headers())
     assert [row["id"] for row in again.json()] == expected
     assert not [w for w in remote.box.commands if w[2:3] == [codex_sessions.REMOTE_HEAD_SCRIPT]]
+
+
+CX_SHAPES = {
+    "empty": "0bbbbbbb-0000-7000-8000-000000000001",
+    "guardian": "0bbbbbbb-0000-7000-8000-000000000002",
+    "cli": "0bbbbbbb-0000-7000-8000-000000000003",
+    "spawn": "0bbbbbbb-0000-7000-8000-000000000004",
+    "exec": "0bbbbbbb-0000-7000-8000-000000000005",
+    "none": "0bbbbbbb-0000-7000-8000-000000000006",
+}
+
+
+def _source_corpus(home: Path, work: Path) -> None:
+    """One rollout per ``source`` shape Codex writes, newest first:
+
+    * empty (BASE+1000): a 0-byte rollout (not listed: nothing to resume);
+    * guardian (+950): ``source: {"subagent": {"other": "guardian"}}``,
+      ``thread_source: "guardian_review"`` (not listed);
+    * cli (+900): ``source: "cli"``, no ``thread_source`` (listed);
+    * spawn (+800): ``source: {"subagent": {"thread_spawn": ...}}`` (not listed);
+    * exec (+700): ``source: "exec"``, ``thread_source: "user"`` (listed);
+    * none (+500): ``source: null`` (listed).
+    """
+    path = home / "sessions" / "2026" / "12" / "06" / f"rollout-x-{CX_SHAPES['empty']}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    os.utime(path, (BASE_TIME + 1000, BASE_TIME + 1000))
+    shapes = [
+        ("guardian", "guardian_review", {"subagent": {"other": "guardian"}}, 950),
+        ("cli", None, "cli", 900),
+        ("spawn", "subagent", {"subagent": {"thread_spawn": {"depth": 1}}}, 800),
+        ("exec", "user", "exec", 700),
+        ("none", None, None, 500),
+    ]
+    for name, thread_source, source, offset in shapes:
+        session_id = CX_SHAPES[name]
+        meta = _sourced_meta(session_id, str(work), thread_source, source)
+        _rollout(home, "2026/12/06", session_id, [meta, _message("user", name)], BASE_TIME + offset)
+
+
+_SHAPE_CASES = [
+    (1, ["cli"]),
+    (2, ["cli", "exec"]),
+    (10, ["cli", "exec", "none"]),
+]
+
+
+@pytest.mark.parametrize(("limit", "expected"), _SHAPE_CASES)
+def test_codex_lists_a_thread_unless_its_source_is_a_subagent(local_env, tmp_path, limit, expected):
+    _source_corpus(local_env / ".codex", _work(tmp_path))
+    resp = _client().get(f"/api/v1/agent-sessions?tool=codex&limit={limit}", headers=_headers())
+    assert [row["id"] for row in resp.json()] == [CX_SHAPES[name] for name in expected]
+
+
+@posix_box
+@pytest.mark.parametrize(("limit", "expected"), _SHAPE_CASES)
+def test_remote_codex_lists_a_thread_unless_its_source_is_a_subagent(
+    remote, tmp_path, limit, expected
+):
+    home = _remote_home(remote) / ".codex"
+    _source_corpus(home, _work(tmp_path / "remote-tree"))
+    url = f"/api/v1/agent-sessions?tool=codex&box={REMOTE_BOX}&limit={limit}"
+    resp = remote.client.get(url, headers=_headers())
+    assert [row["id"] for row in resp.json()] == [CX_SHAPES[name] for name in expected]
+    # Only the listed threads' heads are sent; the others send their first line only.
+    heads = [w for w in remote.box.commands if w[2:3] == [codex_sessions.REMOTE_HEAD_SCRIPT]]
+    sent = [path[-42:-6] for words in heads for path in words[6::2]]
+    assert sent == [CX_SHAPES[name] for name in expected]
+
+
+def _agy_ids(data: list[dict]) -> list[str]:
+    return [row["id"] for row in data]
+
+
+def test_agy_lists_only_conversations_without_a_parent(local_env, tmp_path):
+    _agy_db(local_env / ".gemini" / "antigravity-cli", _work(tmp_path))
+    resp = _client().get("/api/v1/agent-sessions?tool=agy", headers=_headers())
+    assert _agy_ids(resp.json()) == [AG_E, AG_A, AG_B, AG_C, AG_D]
+
+
+@posix_box
+def test_remote_agy_lists_only_conversations_without_a_parent(remote, tmp_path):
+    _agy_db(_remote_home(remote) / ".gemini" / "antigravity-cli", _work(tmp_path / "remote-tree"))
+    resp = remote.client.get(
+        f"/api/v1/agent-sessions?tool=agy&box={REMOTE_BOX}", headers=_headers()
+    )
+    assert _agy_ids(resp.json()) == [AG_E, AG_A, AG_B, AG_C, AG_D]
+
+
+def test_agy_find_is_blind_to_case_on_the_local_box(local_env, tmp_path, tmux_spy):
+    _agy_db(local_env / ".gemini" / "antigravity-cli", _work(tmp_path))
+    resp = _client().post(
+        f"/api/v1/agent-sessions/agy/{AG_A.upper()}/open", json={"box": "local"}, headers=_headers()
+    )
+    assert (resp.status_code, resp.json()["tool"]) == (200, "agy")
+
+
+@posix_box
+def test_agy_find_is_blind_to_case_on_a_remote_box(remote, tmp_path):
+    _agy_db(_remote_home(remote) / ".gemini" / "antigravity-cli", _work(tmp_path / "remote-tree"))
+    resp = remote.client.post(
+        f"/api/v1/agent-sessions/agy/{AG_A.upper()}/open",
+        json={"box": REMOTE_BOX},
+        headers=_headers(),
+    )
+    assert (resp.status_code, resp.json()["tool"]) == (200, "agy")

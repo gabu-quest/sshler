@@ -14,7 +14,6 @@ export const DEFAULT_RESUME_TEMPLATES: Record<AgentTool, string> = {
   codex: "codex resume {id}",
   agy: "agy --conversation {id}",
 };
-export const DEFAULT_RESUME_TEMPLATE = DEFAULT_RESUME_TEMPLATES.claude;
 
 const TEMPLATES_KEY = "sshler:sessions:resumeTemplates";
 const OVERRIDES_KEY = "sshler:sessions:resumeOverrides";

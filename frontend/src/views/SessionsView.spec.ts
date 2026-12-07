@@ -348,6 +348,27 @@ describe("SessionsView", () => {
       await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
       expect(mockOpen).toHaveBeenCalledWith("codex", "a", null, "codex resume {id}", "local");
     });
+
+    it("an override saved after the page's tool changed is stored under the row's tool", async () => {
+      routeState.query = { tool: "codex" };
+      mockFetch.mockResolvedValueOnce([makeSession("a", { tool: "codex" })]);
+      mockFetch.mockResolvedValue([]);
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+
+      await fireEvent.click(screen.getByTestId("cmd-a"));
+      await fireEvent.update(screen.getByTestId("sessions-tool") as HTMLSelectElement, "claude");
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "local"));
+      await fireEvent.update(
+        screen.getByTestId("claude-override-input") as HTMLInputElement,
+        "codex resume {id} --yolo",
+      );
+      await fireEvent.click(screen.getByTestId("claude-override-save"));
+
+      expect(JSON.parse(localStorage.getItem("sshler:sessions:resumeOverrides") ?? "null")).toEqual({
+        codex: { a: "codex resume {id} --yolo" },
+      });
+    });
   });
 
   it("a per-session override is saved and sent on resume", async () => {

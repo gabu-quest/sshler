@@ -1296,6 +1296,7 @@ _SCRIPTS = (
     scanner.REMOTE_GIT_ROOT_SCRIPT,
     codex_sessions.REMOTE_LIST_SCRIPT,
     codex_sessions.REMOTE_HEAD_SCRIPT,
+    codex_sessions.REMOTE_FIRST_LINE_SCRIPT,
     codex_sessions.REMOTE_CAT_SCRIPT,
     agy_sessions.REMOTE_STAT_SCRIPT,
 )

@@ -132,3 +132,36 @@ def records(output: str, frame_mark: str) -> Iterator[list[str]]:
         if at == -1:
             continue
         yield chunk[at + len(frame_mark) + 1 :].split("\t")
+
+
+def within(path: Path, resolved_base: Path) -> bool:
+    """True iff *path* resolves to a location inside *resolved_base*.
+
+    ``Path.glob`` follows symlinks, so a symlink planted under a tool's folder could
+    otherwise point a reader at arbitrary files elsewhere on disk.
+    """
+    try:
+        return path.resolve().is_relative_to(resolved_base)
+    except OSError:
+        return False
+
+
+# --- the GNU find probe of a remote box ----------------------------------------
+
+# The status a listing script exits with when the box has no GNU find.
+NO_GNU_FIND_STATUS = 3
+
+# The first lines of every reader's listing script: exit ``NO_GNU_FIND_STATUS``
+# unless the box has a ``find`` that takes ``-printf`` (GNU find; busybox's lacks it).
+GNU_FIND_PROBE = r"""command -v find >/dev/null 2>&1 || exit 3
+find / -maxdepth 0 -printf '' >/dev/null 2>&1 || exit 3
+"""
+
+
+def check_listed(ran: _Ran, *, unreadable: str, failed: str) -> None:
+    """Raise for a listing script's status: ``BoxUnreadableError(unreadable)`` when
+    the probe found no GNU find, ``BoxReadError(failed)`` for any other failure."""
+    if ran.status == NO_GNU_FIND_STATUS:
+        raise BoxUnreadableError(unreadable)
+    if ran.status != 0:
+        raise BoxReadError(failed)

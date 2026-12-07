@@ -131,15 +131,15 @@ const editingSession = ref<AgentSession | null>(null);
 const overrideDraft = ref("");
 function openOverrideEditor(session: AgentSession) {
   editingSession.value = session;
-  overrideDraft.value = store.overrideFor(tool.value, session.id);
+  overrideDraft.value = store.overrideFor(session.tool, session.id);
   showOverrideEditor.value = true;
 }
 function saveOverride() {
-  if (editingSession.value) store.setOverride(tool.value, editingSession.value.id, overrideDraft.value);
+  if (editingSession.value) store.setOverride(editingSession.value.tool, editingSession.value.id, overrideDraft.value);
   showOverrideEditor.value = false;
 }
 function clearOverride() {
-  if (editingSession.value) store.setOverride(tool.value, editingSession.value.id, null);
+  if (editingSession.value) store.setOverride(editingSession.value.tool, editingSession.value.id, null);
   overrideDraft.value = "";
   showOverrideEditor.value = false;
 }
@@ -300,10 +300,10 @@ async function handleResume(session: AgentSession, navigate = false) {
   resumingId.value = session.id;
   try {
     const result = await openAgentSession(
-      tool.value,
+      session.tool,
       session.id,
       token.value,
-      store.templateFor(tool.value, session.id),
+      store.templateFor(session.tool, session.id),
       box.value,
     );
     if (result.already_open) {
@@ -329,7 +329,7 @@ async function handleResume(session: AgentSession, navigate = false) {
 }
 
 async function handleCopy(session: AgentSession) {
-  const command = store.templateFor(tool.value, session.id).replace("{id}", session.id);
+  const command = store.templateFor(session.tool, session.id).replace("{id}", session.id);
   try {
     await navigator.clipboard.writeText(command);
     message.success(t("agentSessions.copied"));
@@ -625,7 +625,7 @@ onUnmounted(() => {
                       v{{ session.version }}
                     </NTag>
                     <NTag
-                      v-if="store.hasOverride(tool, session.id)"
+                      v-if="store.hasOverride(session.tool, session.id)"
                       size="small"
                       type="warning"
                       round
@@ -710,7 +710,7 @@ onUnmounted(() => {
         <div v-if="editingSession" class="claude-cmd-pop__sub">{{ editingSession.title }}</div>
         <NInput
           v-model:value="overrideDraft"
-          :placeholder="store.resumeTemplate"
+          :placeholder="editingSession ? store.globalTemplate(editingSession.tool) : ''"
           data-testid="claude-override-input"
         />
         <div class="claude-cmd-pop__hint">{{ t("agentSessions.command.hint") }}</div>

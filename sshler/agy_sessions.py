@@ -22,7 +22,8 @@ database lists nothing. Title: ``title``, else ``preview``, else "(untitled
 session)". cwd: the first ``workspace_uris`` entry decoded as a path (``file://``,
 percent-escapes, a Windows drive ``file:///C:/x`` as ``C:/x``); an entry that is not
 a local file URI, or a list that is empty or not JSON, gives no cwd. Last active:
-``last_modified_time``.
+``last_modified_time``. A conversation with a ``parent_conversation_id`` was started
+by agy for another one (a research agent), not by the user, so it is not listed.
 """
 
 from __future__ import annotations
@@ -41,12 +42,13 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .agent_sessions import (
+    GNU_FIND_PROBE,
     UNTITLED,
     BoxReadError,
-    BoxUnreadableError,
     CommandRunner,
     SessionBox,
     SessionInfo,
+    check_listed,
     clip_title,
     is_valid_session_id,
     mark,
@@ -58,12 +60,13 @@ DB_NAME = "conversation_summaries.db"
 WAL_NAME = DB_NAME + "-wal"
 NO_GNU_FIND = "this box has no GNU find; agy sessions can't be read here"
 LIST_TIMEOUT = 30.0
-_NO_GNU_FIND_STATUS = 3
 
 _QUERY = (
     "SELECT conversation_id, title, preview, last_modified_time, workspace_uris "
     "FROM conversation_summaries"
 )
+# A conversation agy started for another (a research agent) names its parent here.
+_PARENT_COLUMN = "parent_conversation_id"
 
 
 @dataclass(frozen=True)
@@ -155,7 +158,12 @@ def read_rows(db: Path) -> list[_Row]:
     as sqlite does when it replays a WAL). Raises ``sqlite3.Error``."""
     connection = sqlite3.connect(db)
     try:
-        fetched = connection.execute(_QUERY).fetchall()
+        info = connection.execute("PRAGMA table_info(conversation_summaries)")
+        columns = {row[1] for row in info}
+        query = _QUERY
+        if _PARENT_COLUMN in columns:
+            query += f" WHERE coalesce({_PARENT_COLUMN}, '') = ''"
+        fetched = connection.execute(query).fetchall()
     finally:
         connection.close()
     rows: list[_Row] = []
@@ -266,23 +274,27 @@ def list_agy_sessions(limit: int = 100, since_days: float | None = None) -> list
     return [_info(row, _local_root(row.cwd)) for row in _select(_local_rows(), limit, since_days)]
 
 
+def _row_of(rows: Sequence[_Row], session_id: str) -> _Row | None:
+    """The row of *session_id* (any letter case) among *rows*, or None."""
+    wanted = session_id.lower()
+    return next((row for row in rows if row.id == wanted), None)
+
+
 def get_agy_session(session_id: str) -> SessionInfo | None:
     if not is_valid_session_id(session_id):
         return None
-    for row in _local_rows():
-        if row.id == session_id.lower():
-            return _info(row, _local_root(row.cwd))
-    return None
+    row = _row_of(_local_rows(), session_id)
+    return None if row is None else _info(row, _local_root(row.cwd))
 
 
 # --- a remote box ------------------------------------------------------------
 
 # Gives the agy folder and the mtime and size of its database and WAL. $1 is the frame
 # mark, $2 find's -printf format. Exits 3 without GNU find.
-REMOTE_STAT_SCRIPT = r"""mark=$1
-command -v find >/dev/null 2>&1 || exit 3
-find / -maxdepth 0 -printf '' >/dev/null 2>&1 || exit 3
-dir=$HOME/.gemini/antigravity-cli
+REMOTE_STAT_SCRIPT = (
+    "mark=$1\n"
+    + GNU_FIND_PROBE
+    + r"""dir=$HOME/.gemini/antigravity-cli
 printf '%s\tB\t%s\0' "$mark" "$dir"
 [ -d "$dir" ] || exit 0
 find "$dir/" -mindepth 1 -maxdepth 1 -type f \
@@ -290,6 +302,7 @@ find "$dir/" -mindepth 1 -maxdepth 1 -type f \
     -printf "$2" 2>/dev/null
 exit 0
 """
+)
 
 
 def parse_stat(output: str, frame_mark: str) -> tuple[str, _Stamp] | None:
@@ -320,10 +333,9 @@ async def _remote_rows(box: SessionBox, runner: CommandRunner) -> list[_Row]:
         timeout=LIST_TIMEOUT,
         program="sh",
     )
-    if ran.status == _NO_GNU_FIND_STATUS:
-        raise BoxUnreadableError(NO_GNU_FIND)
-    if ran.status != 0:
-        raise BoxReadError(f"could not list the agy sessions on {box.name}")
+    check_listed(
+        ran, unreadable=NO_GNU_FIND, failed=f"could not list the agy sessions on {box.name}"
+    )
     found = parse_stat(ran.output, frame)
     if found is None:
         return []
@@ -369,8 +381,8 @@ class AgyReader:
             return None
         if box.runner is None:
             return await asyncio.to_thread(get_agy_session, session_id)
-        rows = [row for row in await _remote_rows(box, box.runner) if row.id == session_id]
-        infos = await _remote_infos(box, box.runner, rows[:1])
+        row = _row_of(await _remote_rows(box, box.runner), session_id)
+        infos = await _remote_infos(box, box.runner, [] if row is None else [row])
         return infos[0] if infos else None
 
 

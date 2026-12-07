@@ -28,11 +28,15 @@ those blocks are dropped and a message with no other text is not the prompt.
   and per box for the index ``(mtime, size)``. Every value reaches the box's shell as
   a quoted word given to a fixed script.
 
-A rollout whose ``session_meta`` says ``thread_source: "subagent"`` is a sub-thread
-Codex started for itself, not a session the user can resume, so it is not listed (any
-other value, or no ``session_meta``, is listed). ``since_days`` is applied to the
-listing before any head is read; ``limit`` counts listed sessions, so heads are read
-newest-first in batches until ``limit`` user sessions are found or the listing ends.
+A rollout whose ``session_meta`` ``source`` is an object holding a ``subagent`` key
+is a thread Codex started for itself (a spawned sub-thread, a guardian review), not
+the user's, so it is not listed; any other ``source`` (``cli``, ``exec``, ``vscode``,
+none) or no ``session_meta`` is the user's. An empty rollout is not listed (it holds
+no session to resume). ``since_days`` is applied to the listing before anything is
+read; ``limit`` counts listed sessions, so rollouts are taken newest-first in batches
+until ``limit`` user sessions are found or the listing ends. A remote box first sends
+only the first line of each rollout not cached (the sub-thread rule needs no more),
+then the head of the user's threads among them.
 """
 
 from __future__ import annotations
@@ -47,16 +51,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .agent_sessions import (
+    GNU_FIND_PROBE,
     UNTITLED,
     BoxReadError,
-    BoxUnreadableError,
     CommandRunner,
     SessionBox,
     SessionInfo,
+    check_listed,
     clip_title,
     is_valid_session_id,
     mark,
     records,
+    within,
 )
 from .claude_sessions import git_root, remote_git_roots, remote_repo_root
 
@@ -72,7 +78,6 @@ NO_GNU_FIND = "this box has no GNU find; Codex sessions can't be read here"
 LIST_TIMEOUT = 30.0
 READ_TIMEOUT = 120.0
 READ_BATCH = 100
-_NO_GNU_FIND_STATUS = 3
 
 _FILE_ID_RE = re.compile(
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", re.IGNORECASE
@@ -92,12 +97,15 @@ class _Head:
 
 # (box, path) -> (mtime, size, head)
 _HEAD_CACHE: dict[tuple[str, str], tuple[float, int, _Head]] = {}
+# (box, path) -> (mtime, size, is a sub-thread), from a remote rollout's first line
+_KIND_CACHE: dict[tuple[str, str], tuple[float, int, bool]] = {}
 # box -> (mtime, size, id -> thread name)
 _INDEX_CACHE: dict[str, tuple[float, int, dict[str, str]]] = {}
 
 
 def clear_caches() -> None:
     _HEAD_CACHE.clear()
+    _KIND_CACHE.clear()
     _INDEX_CACHE.clear()
 
 
@@ -151,6 +159,21 @@ def _prompt_of(obj: dict) -> str | None:
     return None
 
 
+def _is_subthread(first: dict | None) -> bool:
+    """True iff *first*, a rollout's first record, is the ``session_meta`` of a
+    thread Codex started for itself: its ``source`` is an object with ``subagent``."""
+    if first is None or first.get("type") != "session_meta":
+        return False
+    meta = first.get("payload")
+    source = meta.get("source") if isinstance(meta, dict) else None
+    return isinstance(source, dict) and "subagent" in source
+
+
+def first_line_subthread(line: bytes) -> bool:
+    """The sub-thread rule on a rollout's first line (with or without its newline)."""
+    return _is_subthread(_loads(line.split(b"\n", 1)[0]))
+
+
 def parse_head(head: bytes, file_name: str) -> _Head | None:
     """The fields of a rollout from its *head* (whole lines only: a line cut by the
     head's edge is dropped). None when no UUID is found for it."""
@@ -159,8 +182,8 @@ def parse_head(head: bytes, file_name: str) -> _Head | None:
     session_id: str | None = None
     cwd = ""
     version: str | None = None
-    subagent = False
     first = _loads(lines[0]) if lines else None
+    subagent = _is_subthread(first)
     if first is not None and first.get("type") == "session_meta":
         meta = first.get("payload")
         if isinstance(meta, dict):
@@ -170,7 +193,6 @@ def parse_head(head: bytes, file_name: str) -> _Head | None:
                 cwd = meta["cwd"]
             if isinstance(meta.get("cli_version"), str):
                 version = meta["cli_version"]
-            subagent = meta.get("thread_source") == "subagent"
     if session_id is None:
         found = _FILE_ID_RE.search(file_name)
         if found is None:
@@ -238,13 +260,6 @@ def _codex_home() -> Path:
     return Path(base) if base else Path.home() / ".codex"
 
 
-def _within(path: Path, resolved_base: Path) -> bool:
-    try:
-        return path.resolve().is_relative_to(resolved_base)
-    except OSError:
-        return False
-
-
 def _local_index() -> dict[str, str]:
     path = _codex_home() / INDEX_NAME
     try:
@@ -287,13 +302,13 @@ def _local_sessions(pattern: str, limit: int, since_days: float | None) -> list[
     cutoff = time.time() - since_days * 86400 if since_days else None
     listed: list[tuple[os.stat_result, Path]] = []
     for path in base.glob(f"*/*/*/{pattern}"):
-        if not _within(path, resolved):
+        if not within(path, resolved):
             continue
         try:
             stat = path.stat()
         except OSError:
             continue
-        if cutoff is not None and stat.st_mtime < cutoff:
+        if stat.st_size == 0 or (cutoff is not None and stat.st_mtime < cutoff):
             continue
         listed.append((stat, path))
     listed.sort(key=lambda item: item[0].st_mtime, reverse=True)
@@ -344,10 +359,10 @@ def _the(found: list[SessionInfo], session_id: str) -> SessionInfo | None:
 # $2 the name pattern, $3 and $4 find's -printf formats of the index and a rollout.
 # Records end in NUL: first the sessions folder, then the index, then one per rollout.
 # Exits 3 without GNU find.
-REMOTE_LIST_SCRIPT = r"""mark=$1
-command -v find >/dev/null 2>&1 || exit 3
-find / -maxdepth 0 -printf '' >/dev/null 2>&1 || exit 3
-home=${CODEX_HOME:-$HOME/.codex}
+REMOTE_LIST_SCRIPT = (
+    "mark=$1\n"
+    + GNU_FIND_PROBE
+    + r"""home=${CODEX_HOME:-$HOME/.codex}
 printf '%s\tB\t%s\0' "$mark" "$home/sessions"
 [ -d "$home" ] || exit 0
 find "$home/" -mindepth 1 -maxdepth 1 -type f -name session_index.jsonl -printf "$3" 2>/dev/null
@@ -355,6 +370,7 @@ find "$home/" -mindepth 1 -maxdepth 1 -type f -name session_index.jsonl -printf 
 find "$home/sessions/" -mindepth 4 -maxdepth 4 -type f -name "$2" -printf "$4" 2>/dev/null
 exit 0
 """
+)
 
 # Sends the head of each file: $1 the frame mark, then two words per file, the
 # head's length and the path. Each head is preceded by a newline then
@@ -368,6 +384,20 @@ while [ $# -ge 2 ]; do
     fi
     i=$((i + 1))
     shift 2
+done
+printf '\n%s end\n' "$mark"
+"""
+
+# Sends the first line of each file: $1 the frame mark, then one path per file, framed
+# as ``REMOTE_HEAD_SCRIPT`` frames its heads.
+REMOTE_FIRST_LINE_SCRIPT = r"""mark=$1; shift
+i=0
+for f in "$@"; do
+    if [ -f "$f" ] && [ -r "$f" ]; then
+        printf '\n%s %s h\n' "$mark" "$i"
+        head -n 1 -- "$f" 2>/dev/null
+    fi
+    i=$((i + 1))
 done
 printf '\n%s end\n' "$mark"
 """
@@ -415,6 +445,8 @@ def parse_listing(output: str, frame_mark: str) -> _Listing:
         folder, _, file_name = name.rpartition("/")
         if folder.count("/") != 2 or not file_name.endswith(".jsonl"):
             continue
+        if size == 0:  # an empty rollout holds no session
+            continue
         files.append(_Listed(path=f"{base}/{name}", project_dir=folder, mtime=mtime, size=size))
     return _Listing(files=files, index=index)
 
@@ -458,10 +490,7 @@ async def _remote_listing(runner: CommandRunner, box: str, pattern: str) -> _Lis
         timeout=LIST_TIMEOUT,
         program="sh",
     )
-    if ran.status == _NO_GNU_FIND_STATUS:
-        raise BoxUnreadableError(NO_GNU_FIND)
-    if ran.status != 0:
-        raise BoxReadError(f"could not list the Codex sessions on {box}")
+    check_listed(ran, unreadable=NO_GNU_FIND, failed=f"could not list the Codex sessions on {box}")
     return parse_listing(ran.output, frame)
 
 
@@ -493,6 +522,36 @@ def _remote_cached(box: str, item: _Listed) -> _Head | None:
     if cached is None or cached[:2] != (item.mtime, item.size):
         return None
     return cached[2]
+
+
+def _remote_kind(box: str, item: _Listed) -> bool | None:
+    """Whether a remote rollout is a sub-thread, when known for its mtime and size."""
+    head = _remote_cached(box, item)
+    if head is not None:
+        return head.subagent
+    cached = _KIND_CACHE.get((box, item.path))
+    if cached is None or cached[:2] != (item.mtime, item.size):
+        return None
+    return cached[2]
+
+
+async def _read_kinds(runner: CommandRunner, box: str, files: Sequence[_Listed]) -> None:
+    """Read the first line of *files* and cache whether each is a sub-thread."""
+    for start in range(0, len(files), READ_BATCH):
+        batch = files[start : start + READ_BATCH]
+        frame = mark()
+        words = ["sh", "-c", REMOTE_FIRST_LINE_SCRIPT, "sh", frame, *(i.path for i in batch)]
+        ran = await runner.run(words, folder=None, timeout=READ_TIMEOUT, program="sh")
+        if ran.status != 0:
+            raise BoxReadError(f"could not read the Codex sessions on {box}")
+        try:
+            lines = parse_heads(ran.output, frame, len(batch))
+        except BoxReadError as exc:
+            raise BoxReadError(f"could not read the Codex sessions on {box}") from exc
+        for item, line in zip(batch, lines, strict=True):
+            if line:
+                kind = first_line_subthread(line)
+                _KIND_CACHE[(box, item.path)] = (item.mtime, item.size, kind)
 
 
 async def _read_heads(runner: CommandRunner, box: str, files: Sequence[_Listed]) -> None:
@@ -533,15 +592,22 @@ async def _remote_sessions(
     while at < len(files) and len(present) < limit:
         # The first batch is just what the limit still needs (all of it, when every
         # rollout is the user's); later ones are full, as sub-threads came between.
+        # First lines are read for the whole batch; heads only for the user threads
+        # the limit still needs, so a thread not shown sends no head.
         size = limit - len(present) if at == 0 else max(limit - len(present), READ_BATCH)
         batch = files[at : at + size]
         at += len(batch)
-        fresh = [item for item in batch if _remote_cached(box, item) is None]
+        unknown = [item for item in batch if _remote_kind(box, item) is None]
+        if unknown:
+            await _read_kinds(runner, box, unknown)
+        users = [item for item in batch if _remote_kind(box, item) is False]
+        users = users[: limit - len(present)]
+        fresh = [item for item in users if _remote_cached(box, item) is None]
         if fresh:
             await _read_heads(runner, box, fresh)
-        for item in batch:
+        for item in users:
             head = _remote_cached(box, item)
-            if head is not None and not head.subagent and len(present) < limit:
+            if head is not None:
                 present.append((item, head))
     await remote_git_roots(runner, box, _cwds(head for _, head in present))
     return [

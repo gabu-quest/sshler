@@ -49,15 +49,17 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .agent_sessions import (
+    GNU_FIND_PROBE,
     UNTITLED,
     BoxReadError,
-    BoxUnreadableError,
     CommandRunner,
     SessionBox,
     SessionInfo,
+    check_listed,
     clip_title,
     is_valid_session_id,
     records,
+    within,
 )
 from .agent_sessions import mark as new_mark
 
@@ -404,18 +406,6 @@ def _parse_session_file(path: Path) -> SessionInfo | None:
     )
 
 
-def _within(path: Path, resolved_base: Path) -> bool:
-    """True iff *path* resolves to a location inside *resolved_base*.
-
-    ``Path.glob`` follows symlinks, so a symlink planted under projects/ could
-    otherwise point the scanner at arbitrary ``.jsonl`` files elsewhere on disk.
-    """
-    try:
-        return path.resolve().is_relative_to(resolved_base)
-    except OSError:
-        return False
-
-
 def _parse_cached(path: Path, stat: os.stat_result) -> SessionInfo | None:
     """Parse *path*, whose ``stat`` the caller took, reusing the cache when mtime and
     size are unchanged."""
@@ -444,7 +434,7 @@ def list_claude_sessions(limit: int = 100, since_days: float | None = None) -> l
 
     listed: list[tuple[os.stat_result, Path]] = []
     for path in base.glob("*/*.jsonl"):
-        if not _within(path, resolved_base):
+        if not within(path, resolved_base):
             continue
         try:
             stat = path.stat()
@@ -473,7 +463,7 @@ def get_claude_session(session_id: str) -> SessionInfo | None:
         return None
     resolved_base = base.resolve()
     for path in base.glob(f"*/{session_id}.jsonl"):
-        if not _within(path, resolved_base):
+        if not within(path, resolved_base):
             continue
         try:
             stat = path.stat()
@@ -494,8 +484,6 @@ READ_TIMEOUT = 120.0
 # Files read per batched command: bounds the size of one command line and of one
 # answer (each file sends its head and at most three title lines).
 READ_BATCH = 100
-# The status the listing script exits with when the box has no GNU find.
-_NO_GNU_FIND_STATUS = 3
 
 # Lists ``<config-dir>/projects/*/*.jsonl`` (only top-level session files; the
 # projects folder may be a symlink, as ``"$base/"`` is followed; a symlink inside
@@ -503,10 +491,10 @@ _NO_GNU_FIND_STATUS = 3
 # find's -printf format (built from the mark). Records end in NUL: first the
 # projects folder, then one per transcript. Exits 3 without GNU find or GNU tac
 # (``tac -b``, which busybox lacks, stands for it).
-REMOTE_LIST_SCRIPT = r"""mark=$1
-command -v find >/dev/null 2>&1 || exit 3
-find / -maxdepth 0 -printf '' >/dev/null 2>&1 || exit 3
-command -v tac >/dev/null 2>&1 || exit 3
+REMOTE_LIST_SCRIPT = (
+    "mark=$1\n"
+    + GNU_FIND_PROBE
+    + r"""command -v tac >/dev/null 2>&1 || exit 3
 tac -b </dev/null >/dev/null 2>&1 || exit 3
 base=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects
 printf '%s\tB\t%s\0' "$mark" "$base"
@@ -514,6 +502,7 @@ printf '%s\tB\t%s\0' "$mark" "$base"
 find "$base/" -mindepth 2 -maxdepth 2 -type f -name "$2" -printf "$3" 2>/dev/null
 exit 0
 """
+)
 
 # Sends the head and the newest title burst of each file. $1 is the frame mark, $2
 # to $4 the three ``TITLE_PREFIXES`` (in their order), $5 ``TITLE_LINE_MAX``, $6
@@ -693,10 +682,7 @@ async def _remote_listing(runner: CommandRunner, box: str, pattern: str) -> list
         timeout=LIST_TIMEOUT,
         program="sh",
     )
-    if ran.status == _NO_GNU_FIND_STATUS:
-        raise BoxUnreadableError(NO_GNU_FIND)
-    if ran.status != 0:
-        raise BoxReadError(f"could not list the Claude sessions on {box}")
+    check_listed(ran, unreadable=NO_GNU_FIND, failed=f"could not list the Claude sessions on {box}")
     return parse_listing(ran.output, mark)
 
 
