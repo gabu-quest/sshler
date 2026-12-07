@@ -362,8 +362,9 @@ def test_agy_list_reads_the_wal_and_leaves_the_files_alone(local_env, tmp_path):
     assert resp.status_code == 200
     data = resp.json()
     assert _rows(data) == [
-        ("agy", AG_E, "Only in the WAL", str(work), str(work)),
-        ("agy", AG_A, "Self-Explanatory Screens Plan", str(work), str(work)),
+        # agy records the folder as a file URI, so a Windows cwd reads C:/..., as recorded.
+        ("agy", AG_E, "Only in the WAL", work.as_posix(), str(work)),
+        ("agy", AG_A, "Self-Explanatory Screens Plan", work.as_posix(), str(work)),
         ("agy", AG_B, "Neon Topic 17", "C:/Users/Me Two", None),
         ("agy", AG_C, "Empty", "", None),
         ("agy", AG_D, "Broken", "", None),
