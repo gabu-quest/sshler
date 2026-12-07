@@ -28,6 +28,7 @@ import { useBoxesStore } from "@/stores/boxes";
 import { useI18n } from "@/i18n";
 import { useResponsive } from "@/composables/useResponsive";
 import { getEmojiForString } from "@/utils/emoji-favicon";
+import { lastTool } from "@/stores/agentSessions";
 
 interface CommandAction {
   id: string;
@@ -133,14 +134,18 @@ const actions = computed((): CommandAction[] => [
     keywords: ["html", "pages", "projects", "catalog"],
   },
   {
-    id: "nav-claude",
-    label: t('palette.action_claude'),
-    description: t('palette.action_claude_desc'),
+    id: "nav-sessions",
+    label: t('palette.action_sessions'),
+    description: t('palette.action_sessions_desc'),
     icon: PhRobot,
     shortcut: "Alt+L",
     category: t('nav.navigation'),
-    action: () => router.push(appStore.activeBox ? { path: "/claude", query: { box: appStore.activeBox } } : "/claude"),
-    keywords: ["ai", "sessions", "resume"],
+    action: () =>
+      router.push({
+        path: "/sessions",
+        query: { ...(appStore.activeBox ? { box: appStore.activeBox } : {}), tool: lastTool() ?? "claude" },
+      }),
+    keywords: ["ai", "claude", "codex", "agy", "resume"],
   },
   {
     id: "nav-diff",

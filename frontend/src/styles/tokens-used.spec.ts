@@ -16,7 +16,7 @@ const OWNED = [
   "views/LoginView.vue",
   "views/NotFoundView.vue",
   "views/ProgressView.vue",
-  "views/ClaudeSessionsView.vue",
+  "views/SessionsView.vue",
   "views/ArtifactsView.vue",
   "views/DiffView.vue",
   "components/ContentSearchInput.vue",

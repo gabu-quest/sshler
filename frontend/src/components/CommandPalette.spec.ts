@@ -230,7 +230,7 @@ describe("CommandPalette Properties", () => {
         { action: "Multi-Terminal", expectedRoute: "/multi-terminal" },
         { action: "Progress", expectedRoute: "/progress" },
         { action: "Artifacts", expectedRoute: "/artifacts" },
-        { action: "Claude Sessions", expectedRoute: "/claude" },
+        { action: "Sessions", expectedRoute: { path: "/sessions", query: { tool: "claude" } } },
         { action: "Diff", expectedRoute: "/diff" },
       ];
 
@@ -464,7 +464,7 @@ describe("CommandPalette Properties", () => {
       { label: "Multi-Terminal", route: "/multi-terminal" },
       { label: "Progress", route: "/progress" },
       { label: "Artifacts", route: "/artifacts" },
-      { label: "Claude Sessions", route: "/claude" },
+      { label: "Sessions", route: { path: "/sessions", query: { tool: "claude" } } },
       { label: "Diff", route: "/diff" },
       { label: "Settings", route: "/settings" },
     ];

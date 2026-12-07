@@ -40,6 +40,7 @@ import type { BoxStats } from "@/api/types";
 import CommandPalette from "@/components/CommandPalette.vue";
 import ProgressPicker from "@/components/ProgressPicker.vue";
 import ShortcutsOverlay from "@/components/ShortcutsOverlay.vue";
+import { lastTool } from "@/stores/agentSessions";
 
 const appStore = useAppStore();
 const authStore = useAuthStore();
@@ -124,12 +125,18 @@ const primaryLinks = computed(() => {
   ];
 });
 
+// The Sessions page opens on the rail's box and the tool last used there.
+const sessionsLink = () => {
+  const box = appStore.activeBox;
+  return `/sessions?${box ? `box=${encodeURIComponent(box)}&` : ''}tool=${lastTool() ?? 'claude'}`;
+};
+
 const toolLinks = computed(() => {
   const boxQuery = buildBoxQuery();
   return [
     { to: `/commander${boxQuery}`, label: t("commander.title"), icon: PhColumns, shortcut: "Alt+C" },
     { to: "/boxes", label: t("nav.boxes"), icon: PhHardDrives, shortcut: "Alt+B" },
-    { to: `/claude${boxQuery}`, label: t("nav.claude"), icon: PhRobot, shortcut: "Alt+L" },
+    { to: sessionsLink(), label: t("nav.sessions"), icon: PhRobot, shortcut: "Alt+L" },
     { to: "/diff", label: t("nav.diff"), icon: PhGitDiff, shortcut: "Alt+D" },
     { to: "/progress", label: t("nav.progress"), icon: PhChartBar, shortcut: "Alt+P" },
     { to: "/artifacts", label: t("nav.artifacts"), icon: PhGlobe, shortcut: "Alt+A" },

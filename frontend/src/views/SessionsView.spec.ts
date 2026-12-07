@@ -3,9 +3,9 @@ import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "vue";
 
-import type { ClaudeSession } from "@/api/types";
+import type { AgentSession } from "@/api/types";
 import { createI18n } from "@/i18n";
-import ClaudeSessionsView from "./ClaudeSessionsView.vue";
+import SessionsView from "./SessionsView.vue";
 
 const { pushMock, routeState } = vi.hoisted(() => ({
   pushMock: vi.fn(),
@@ -28,15 +28,15 @@ vi.mock("vue-router", async () => {
 });
 
 vi.mock("@/api/http", () => ({
-  fetchClaudeSessions: vi.fn(),
-  openClaudeSession: vi.fn(),
+  fetchAgentSessions: vi.fn(),
+  openAgentSession: vi.fn(),
   fetchBoxes: vi.fn().mockResolvedValue([]),
 }));
 
-import { fetchClaudeSessions, openClaudeSession } from "@/api/http";
+import { fetchAgentSessions, openAgentSession } from "@/api/http";
 
-const mockFetch = vi.mocked(fetchClaudeSessions);
-const mockOpen = vi.mocked(openClaudeSession);
+const mockFetch = vi.mocked(fetchAgentSessions);
+const mockOpen = vi.mocked(openAgentSession);
 
 vi.mock("naive-ui", () => {
   const stub = (template: string, props: string[] = []) => ({ props, template });
@@ -108,8 +108,9 @@ const i18nPlugin = {
   },
 };
 
-function makeSession(id: string, over: Partial<ClaudeSession> = {}): ClaudeSession {
+function makeSession(id: string, over: Partial<AgentSession> = {}): AgentSession {
   return {
+    tool: "claude",
     id,
     cwd: "/proj",
     title: `Title ${id}`,
@@ -125,10 +126,10 @@ function makeSession(id: string, over: Partial<ClaudeSession> = {}): ClaudeSessi
 }
 
 function mountView() {
-  return render(ClaudeSessionsView, { global: { plugins: [i18nPlugin] } });
+  return render(SessionsView, { global: { plugins: [i18nPlugin] } });
 }
 
-describe("ClaudeSessionsView", () => {
+describe("SessionsView", () => {
   beforeEach(() => {
     localStorage.clear();
     window.matchMedia = ((query: string) => ({
@@ -191,6 +192,7 @@ describe("ClaudeSessionsView", () => {
       box: "local",
       session_name: "proj",
       working_directory: "/proj",
+      tool: "claude",
       window: "cl-a1b2c3",
       already_open: false,
     });
@@ -202,7 +204,7 @@ describe("ClaudeSessionsView", () => {
     await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
 
     // Resume sends the resolved command template (default here)…
-    expect(mockOpen).toHaveBeenCalledWith("a", null, "claude --resume {id}", "local");
+    expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claude --resume {id}", "local");
     // …and does NOT navigate away — the user stays in the list.
     expect(pushMock).not.toHaveBeenCalled();
   });
@@ -213,6 +215,7 @@ describe("ClaudeSessionsView", () => {
       box: "local",
       session_name: "proj",
       working_directory: "/proj",
+      tool: "claude",
       window: "cl-a1b2c3",
       already_open: false,
     });
@@ -223,7 +226,7 @@ describe("ClaudeSessionsView", () => {
     await fireEvent.click(screen.getByTestId("resume-open-a"));
     await vi.waitFor(() => expect(pushMock).toHaveBeenCalled());
 
-    expect(mockOpen).toHaveBeenCalledWith("a", null, "claude --resume {id}", "local");
+    expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claude --resume {id}", "local");
     expect(pushMock).toHaveBeenCalledWith({
       name: "terminal",
       query: { box: "local", dir: "/proj", session: "proj" },
@@ -271,6 +274,82 @@ describe("ClaudeSessionsView", () => {
     expect(groupLabels).toEqual(["alpha", "beta"]);
   });
 
+  describe("the tool switch", () => {
+    const codexOpen = {
+      box: "local",
+      session_name: "proj",
+      working_directory: "/proj",
+      tool: "codex" as const,
+      window: "cx-a1b2c3",
+      already_open: false,
+    };
+
+    it("starts on ?tool=, else the last tool used, else claude", async () => {
+      mockFetch.mockResolvedValue([]);
+      routeState.query = { tool: "agy" };
+      let screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "agy", "local"));
+      screen.unmount();
+
+      routeState.query = {};
+      localStorage.setItem("sshler:sessions:tool", "codex");
+      screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "codex", "local"));
+      screen.unmount();
+
+      localStorage.clear();
+      screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "local"));
+    });
+
+    it("the switch changes ?tool=, refetches, empties the list and drops a late answer", async () => {
+      let resolveOld: (rows: AgentSession[]) => void = () => {};
+      mockFetch.mockImplementationOnce(
+        () => new Promise<AgentSession[]>((resolve) => (resolveOld = resolve)),
+      );
+      const screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "local"));
+
+      mockFetch.mockResolvedValueOnce([
+        makeSession("x", { tool: "codex", title: "Codex row" }),
+      ]);
+      await fireEvent.update(screen.getByTestId("sessions-tool") as HTMLSelectElement, "codex");
+
+      expect(pushMock).toHaveBeenCalledWith({ query: { tool: "codex" } });
+      await screen.findByText("Codex row");
+      expect(mockFetch).toHaveBeenLastCalledWith(null, "codex", "local");
+      expect(localStorage.getItem("sshler:sessions:tool")).toBe("codex");
+
+      resolveOld([makeSession("o", { title: "Late Claude row" })]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(screen.queryByText("Late Claude row")).toBeNull();
+      expect(screen.getByText("Codex row")).toBeTruthy();
+    });
+
+    it("says in one line that this tool has no sessions on the box", async () => {
+      routeState.query = { tool: "codex" };
+      mockFetch.mockResolvedValue([]);
+      const screen = mountView();
+      await screen.findByText("No Codex sessions on this box");
+    });
+
+    it("resume sends the tool, and that tool's own template", async () => {
+      routeState.query = { tool: "codex" };
+      localStorage.setItem(
+        "sshler:sessions:resumeTemplates",
+        JSON.stringify({ claude: "claude --resume {id} --c" }),
+      );
+      mockFetch.mockResolvedValue([makeSession("a", { tool: "codex" })]);
+      mockOpen.mockResolvedValue(codexOpen);
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+
+      await fireEvent.click(screen.getByTestId("resume-a"));
+      await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
+      expect(mockOpen).toHaveBeenCalledWith("codex", "a", null, "codex resume {id}", "local");
+    });
+  });
+
   it("a per-session override is saved and sent on resume", async () => {
     localStorage.clear();
     mockFetch.mockResolvedValue([makeSession("a", { title: "Alpha" })]);
@@ -278,6 +357,7 @@ describe("ClaudeSessionsView", () => {
       box: "local",
       session_name: "x",
       working_directory: "/proj",
+      tool: "claude",
       window: "cl-abc123",
       already_open: false,
     });
@@ -296,7 +376,7 @@ describe("ClaudeSessionsView", () => {
     // Resume now sends the override, not the global default.
     await fireEvent.click(screen.getByTestId("resume-a"));
     await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
-    expect(mockOpen).toHaveBeenCalledWith("a", null, "claudeee --resume {id}", "local");
+    expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claudeee --resume {id}", "local");
   });
 
   describe("persistence", () => {
@@ -489,25 +569,25 @@ describe("ClaudeSessionsView", () => {
       mockFetch.mockResolvedValue([]);
       routeState.query = { box: "gabu-server" };
       const first = mountView();
-      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "gabu-server"));
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "gabu-server"));
       first.unmount();
 
       routeState.query = {};
       const { useAppStore } = await import("@/stores/app");
       useAppStore().activeBox = "build";
       const second = mountView();
-      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "build"));
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "build"));
       second.unmount();
 
       useAppStore().activeBox = null;
       mountView();
-      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "local"));
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "local"));
     });
 
     it("switching box while a request is pending shows only the new box's rows", async () => {
-      let resolveOld: (rows: ClaudeSession[]) => void = () => {};
+      let resolveOld: (rows: AgentSession[]) => void = () => {};
       mockFetch.mockImplementationOnce(
-        () => new Promise<ClaudeSession[]>((resolve) => (resolveOld = resolve)),
+        () => new Promise<AgentSession[]>((resolve) => (resolveOld = resolve)),
       );
       mockFetch.mockResolvedValueOnce([makeSession("n", { title: "New box row" })]);
       const { useBoxesStore } = await import("@/stores/boxes");
@@ -516,7 +596,7 @@ describe("ClaudeSessionsView", () => {
         { name: "gabu-server", host: "gabu-server" },
       ] as never);
       const screen = mountView();
-      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "local"));
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "local"));
 
       await fireEvent.update(screen.getByTestId("claude-box") as HTMLSelectElement, "gabu-server");
       await screen.findByText("New box row");
@@ -554,13 +634,13 @@ describe("ClaudeSessionsView", () => {
         { name: "gabu-server", host: "gabu-server" },
       ] as never);
       const screen = mountView();
-      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "local"));
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "local"));
 
       const select = screen.getByTestId("claude-box") as HTMLSelectElement;
       await fireEvent.update(select, "gabu-server");
 
       expect(pushMock).toHaveBeenCalledWith({ query: { box: "gabu-server" } });
-      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "gabu-server"));
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "gabu-server"));
     });
 
     it("open carries the box and the group links use it", async () => {
@@ -570,6 +650,7 @@ describe("ClaudeSessionsView", () => {
         box: "gabu-server",
         session_name: "p",
         working_directory: "/h/p",
+        tool: "claude",
         window: "cl-a1b2c3",
         already_open: false,
       });
@@ -586,7 +667,7 @@ describe("ClaudeSessionsView", () => {
 
       await fireEvent.click(screen.getByTestId("resume-open-a"));
       await vi.waitFor(() => expect(pushMock).toHaveBeenCalled());
-      expect(mockOpen).toHaveBeenCalledWith("a", null, "claude --resume {id}", "gabu-server");
+      expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claude --resume {id}", "gabu-server");
       expect(pushMock).toHaveBeenCalledWith({
         name: "terminal",
         query: { box: "gabu-server", dir: "/h/p", session: "p" },
