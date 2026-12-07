@@ -179,14 +179,13 @@ function baseName(path: string): string {
   return (idx >= 0 ? trimmed.slice(idx + 1) : trimmed) || path;
 }
 
-/** Subdirectory of a session relative to its repo root, or "" if at the root. */
+/** Subdirectory of a session relative to its repo root, or "" if at the root. Both
+ *  paths are compared with "/" only: on Windows a cwd may be C:/x and its root C:\x. */
 function subdirLabel(session: AgentSession): string {
-  const root = session.repo_root?.replace(/[\\/]+$/, "");
-  if (!root || !session.cwd || session.cwd === root) return "";
-  const next = session.cwd.charAt(root.length);
-  return session.cwd.startsWith(root) && (next === "/" || next === "\\")
-    ? session.cwd.slice(root.length + 1)
-    : "";
+  const root = session.repo_root?.replace(/\\/g, "/").replace(/\/+$/, "");
+  const cwd = session.cwd?.replace(/\\/g, "/");
+  if (!root || !cwd || cwd === root) return "";
+  return cwd.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : "";
 }
 
 function formatSize(bytes: number): string {
@@ -683,7 +682,7 @@ onUnmounted(() => {
                   <NButton
                     size="small"
                     quaternary
-                    :type="store.hasOverride(session.id) ? 'warning' : 'default'"
+                    :type="store.hasOverride(session.tool, session.id) ? 'warning' : 'default'"
                     :title="t('agentSessions.command.edit')"
                     :data-testid="`cmd-${session.id}`"
                     @click="openOverrideEditor(session)"

@@ -46,7 +46,7 @@ vi.mock("naive-ui", () => {
       "description",
     ]),
     NButton: stub(
-      '<button class="stub-button" :data-loading="loading" @click="$emit(\'click\')"><slot name="icon" /><slot /></button>',
+      '<button class="stub-button" :data-loading="loading" :data-type="type" @click="$emit(\'click\')"><slot name="icon" /><slot /></button>',
       ["loading", "type"],
     ),
     NSelect: stub(
@@ -261,6 +261,24 @@ describe("SessionsView", () => {
     expect(screen.getByText("worker")).toBeTruthy();
   });
 
+  it("tags the subfolder when the cwd and the repo root use different slashes (Windows)", async () => {
+    // agy records a cwd as C:/..., while the repo root of a Windows box is C:\...
+    mockFetch.mockResolvedValue([
+      makeSession("a", { title: "at root", cwd: "C:/Users/me/proj", repo_root: "C:\\Users\\me\\proj" }),
+      makeSession("b", {
+        title: "in subdir",
+        cwd: "C:/Users/me/proj/worker/api",
+        repo_root: "C:\\Users\\me\\proj",
+      }),
+    ]);
+
+    const screen = mountView();
+    const rows = await screen.findAllByTestId("claude-session");
+
+    expect(rows).toHaveLength(2);
+    expect(screen.getByText("worker/api")).toBeTruthy();
+  });
+
   it("splits sessions from different repos into separate groups", async () => {
     mockFetch.mockResolvedValue([
       makeSession("a", { title: "one", cwd: "/work/alpha", repo_root: "/work/alpha" }),
@@ -387,12 +405,15 @@ describe("SessionsView", () => {
     await screen.findAllByTestId("claude-session");
 
     // Open the per-row command editor, set an override, save.
+    expect(screen.getByTestId("cmd-a").dataset.type).toBe("default");
     await fireEvent.click(screen.getByTestId("cmd-a"));
     await fireEvent.update(
       screen.getByTestId("claude-override-input") as HTMLInputElement,
       "claudeee --resume {id}",
     );
     await fireEvent.click(screen.getByTestId("claude-override-save"));
+    // The row's command button now marks the override.
+    await vi.waitFor(() => expect(screen.getByTestId("cmd-a").dataset.type).toBe("warning"));
 
     // Resume now sends the override, not the global default.
     await fireEvent.click(screen.getByTestId("resume-a"));
