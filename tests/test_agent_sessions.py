@@ -780,7 +780,7 @@ def _source_corpus(home: Path, work: Path) -> None:
       ``thread_source: "guardian_review"`` (not listed);
     * cli (+900): ``source: "cli"``, no ``thread_source`` (listed);
     * spawn (+800): ``source: {"subagent": {"thread_spawn": ...}}`` (not listed);
-    * exec (+700): ``source: "exec"``, ``thread_source: "user"`` (listed);
+    * exec (+700): ``source: "exec"``, ``thread_source: "user"``, a ``codex exec`` run (not listed);
     * none (+500): ``source: null`` (listed).
     """
     path = home / "sessions" / "2026" / "12" / "06" / f"rollout-x-{CX_SHAPES['empty']}.jsonl"
@@ -802,8 +802,8 @@ def _source_corpus(home: Path, work: Path) -> None:
 
 _SHAPE_CASES = [
     (1, ["cli"]),
-    (2, ["cli", "exec"]),
-    (10, ["cli", "exec", "none"]),
+    (2, ["cli", "none"]),
+    (10, ["cli", "none"]),
 ]
 
 
