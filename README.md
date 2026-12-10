@@ -359,7 +359,7 @@ sshler serve --host 0.0.0.0 --auth myuser:mypassword
 **Additional security notes:**
 - **Environment variables**: Never commit your `.env` file to version control. Use `.env.example` as a template. The `.env` file may contain sensitive credentials like password hashes.
 - File uploads are capped at 50 MB (tunable via `--max-upload-mb`). Uploaded content is never executed server-side.
-- SSH connections still honour your system `known_hosts`. Only set `known_hosts: ignore` if you fully understand the risk.
+- Host keys are checked as `ssh -o StrictHostKeyChecking=accept-new` checks them. sshler trusts the keys `ssh` would trust (the `UserKnownHostsFile` and `GlobalKnownHostsFile` of your ssh config, else `~/.ssh/known_hosts`) and its own file, `known_hosts` in sshler's config folder. A host found in none of them is trusted and its key added to sshler's own file; sshler never writes a file under `~/.ssh`. A host that presents a key other than the one on file is refused, and the error names the file and line of the known key and how to remove it. A box with `known_hosts: <path>` in `boxes.yaml` trusts that file only and refuses any host not in it. `known_hosts: ignore` turns checking off for that box; set it only if you fully understand the risk. A `ProxyJump` host is checked by asyncssh against your own files only: a jump host not yet in them is refused, and the error says to connect to it once with `ssh`, which records its key.
 - If you expose sshler beyond localhost, opt-in via `--allow-origin` and add `--auth user:pass` (a password). Use it only on networks you trust and put TLS in front (nginx, Caddy, etc.).
 - There is no telemetry, analytics, or call-home behaviour.
 
@@ -1081,7 +1081,7 @@ sshler serve --host 0.0.0.0 --auth myuser:mypassword
 **追加のセキュリティに関する注意:**
 - **環境変数**: `.env` ファイルをバージョン管理にコミットしないでください。`.env.example` をテンプレートとして使用してください。`.env` ファイルにはパスワードハッシュなどの機密情報が含まれる可能性があります。
 - ファイルアップロードは 50 MB まで（`--max-upload-mb` で調整可能）。アップロードされたコンテンツはサーバー側で実行されません。
-- SSH 接続はシステムの `known_hosts` を尊重します。リスクを完全に理解している場合のみ `known_hosts: ignore` を設定してください。
+- ホスト鍵は `ssh -o StrictHostKeyChecking=accept-new` と同じように検証されます。sshler が信頼するのは、`ssh` が信頼する鍵（ssh 設定の `UserKnownHostsFile` と `GlobalKnownHostsFile`、なければ `~/.ssh/known_hosts`）と、sshler の設定フォルダーにある自身のファイル `known_hosts` です。どこにも載っていないホストは信頼され、その鍵が sshler 自身のファイルに追記されます。sshler が `~/.ssh` 以下のファイルに書き込むことはありません。登録済みの鍵と異なる鍵を提示したホストは拒否され、エラーには登録済みの鍵のファイルと行、その削除方法が示されます。`boxes.yaml` に `known_hosts: <パス>` を設定したボックスはそのファイルだけを信頼し、載っていないホストを拒否します。`known_hosts: ignore` はそのボックスの検証を無効にします。リスクを完全に理解している場合のみ設定してください。`ProxyJump` の踏み台ホストは asyncssh があなた自身のファイルだけで検証するため、まだ載っていない踏み台ホストは拒否され、エラーには `ssh` で一度接続して鍵を登録するよう示されます。
 - ローカルホスト以外に公開する場合は、`--allow-origin` でオプトインし、`--auth user:pass`（パスワード）を追加してください。信頼できるネットワークでのみ使用し、TLS（nginx、Caddy など）を前段に配置してください。
 - テレメトリ、アナリティクス、コールホーム機能は一切ありません。
 

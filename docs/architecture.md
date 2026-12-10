@@ -114,6 +114,35 @@ nothing; it keeps its answer until the ssh config file's mtime or size changes, 
 the list with `error` set (`Box.error`, `APIBox.error`). The box list's cache key holds the
 mtime of the ssh config as well as of `boxes.yaml` (`api/dependencies.py`).
 
+## Host keys: accept-new, recorded in sshler's own file
+
+`sshler/known_hosts.py` owns which host keys are trusted and the recording of a new one;
+`ssh.connect` only builds its check (`HostKeys`) and gives it to asyncssh twice: as the
+`known_hosts` callable (the trusted, CA and revoked keys for the host) and through
+`client_factory` (asyncssh asks the client about a key none of them is). The trusted files are
+what `ssh` would trust, read from asyncssh's own options (`UserKnownHostsFile` and
+`GlobalKnownHostsFile`, else `~/.ssh/known_hosts`), plus `<config_dir>/known_hosts`. A host
+with no trusted key is accepted and one line appended to sshler's file (mode 0600, `[host]:port`
+off port 22, hashed when the name holds a character a plain line would misread), under a
+process lock and a file lock that re-reads the file first, so two first contacts record one
+line. A host with a trusted key that presents another is refused with
+`ssh.HostKeyRefusedError`, whose text names the file and line and the fix; it is an
+`SSHError`, so REST answers it `unreachable` and the terminal socket shows the same text.
+sshler never writes under `~/.ssh`. A line that cannot be read is skipped, as OpenSSH skips
+it. `known_hosts: <path>` makes that file the only one, strict; `known_hosts: ignore` is the
+one call that passes asyncssh `known_hosts=None`.
+
+A `ProxyJump` host is not reached by this check: asyncssh opens the jump connection itself
+(`asyncssh/connection.py` `_open_tunnel`) with only the config, so it checks the jump host
+strictly against the user's files, never records it, and `ignore` does not reach it. `connect`
+tells that refusal apart (the check was never asked for the box's keys) and says to connect to
+the jump host once with `ssh`.
+
+A refused key is an answer, not an unreachable box: neither failure cache
+(`api/dependencies.py`, `ssh_pool.py`) marks the box for it, so every try says the refusal's
+own words. The recording path and both caches are tested without a server in
+`tests/test_host_key_refusal.py`, which also runs on Windows, where the file lock is other code.
+
 ## Signing in
 
 With a password set (`--auth`, or `SSHLER_USERNAME` with `SSHLER_PASSWORD_HASH` or

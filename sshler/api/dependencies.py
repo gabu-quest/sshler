@@ -19,7 +19,7 @@ from ..config import (
     resolve_ssh_config_path,
 )
 from ..config_cache import get_cache
-from ..ssh import SSHError, connect
+from ..ssh import HostKeyRefusedError, SSHError, connect
 from .failure import REASON_NOT_FOUND, REASON_TOKEN, Failure
 
 if TYPE_CHECKING:  # pragma: no cover - type checking only
@@ -124,6 +124,10 @@ class APIDependencies:
                 known_hosts=box.known_hosts,
                 ssh_config_path=application_config.ssh_config_path,
             )
+        except HostKeyRefusedError:
+            # A refusal is an answer, not an unreachable box: the next try must say
+            # the same words, not "unreachable (retry in 59s)".
+            raise
         except (SSHError, OSError):
             _CONNECT_FAIL_CACHE[box.name] = time.time()
             raise

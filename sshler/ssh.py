@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import asyncssh
 
+from . import known_hosts as host_keys
 from .tmux import remote_tmux_command
 
 
@@ -24,6 +25,11 @@ class SSHError(Exception):
         ``asyncssh`` の詳細に依存せずに呼び出し側が例外処理できるようにするための
         ラッパー例外です。
     """
+
+
+class HostKeyRefusedError(SSHError):
+    """The host's key is not one sshler may trust; the text names the host, the file
+    and line of the known key, and the fix."""
 
 
 @dataclass(frozen=True)
@@ -64,13 +70,14 @@ def connection_args(
 
 
 def _options(args: dict[str, Any]) -> asyncssh.SSHClientConnectionOptions:
-    """asyncssh's options for ``args``, built without loading a key or a known host.
+    """asyncssh's options for ``args``, built without loading a key or a known host
+    (``known_hosts`` is left unset, so the options only name the config's files).
 
     Raises:
         ValueError: asyncssh refuses the config (``ConfigParseError`` and others).
         OSError: a config file it cannot read.
     """
-    return asyncssh.SSHClientConnectionOptions(**{**args, "client_keys": None, "known_hosts": None})
+    return asyncssh.SSHClientConnectionOptions(**{**args, "client_keys": None})
 
 
 def _resolved(options: asyncssh.SSHClientConnectionOptions) -> Resolved:
@@ -83,8 +90,9 @@ def _resolved(options: asyncssh.SSHClientConnectionOptions) -> Resolved:
     )
 
 
-def _prepared(args: dict[str, Any]) -> tuple[dict[str, Any], Resolved]:
-    """``args`` ready for ``asyncssh.connect``, and what they resolve to.
+def _prepared(args: dict[str, Any]) -> tuple[dict[str, Any], Resolved, list[str]]:
+    """``args`` ready for ``asyncssh.connect``, what they resolve to, and the
+    known-hosts files ``ssh`` would trust for them.
 
     An ``IdentityFile`` that does not exist is skipped, as OpenSSH skips it (asyncssh
     raises ``FileNotFoundError``): the box connects with the listed keys that exist,
@@ -97,7 +105,11 @@ def _prepared(args: dict[str, Any]) -> tuple[dict[str, Any], Resolved]:
         if len(present) < len(listed):
             # ignore_encrypted is what asyncssh uses for keys it reads from the config.
             args = {**args, "client_keys": present, "ignore_encrypted": True}
-    return args, _resolved(options)
+    return (
+        args,
+        _resolved(options),
+        host_keys.user_files(cast("list[str] | None", options.known_hosts)),
+    )
 
 
 _RESOLVED: dict[tuple[Any, ...], Resolved | ValueError | OSError] = {}
@@ -168,35 +180,39 @@ async def connect(
         user: The user boxes.yaml sets, else ``None``.
         port: The port boxes.yaml sets, else ``None``.
         keyfile: The private key boxes.yaml sets; it replaces the config's keys.
-        known_hosts: Known-hosts override or ``"ignore"`` to disable checks.
+        known_hosts: ``None`` checks the host key as ``ssh`` with accept-new does
+            (:mod:`sshler.known_hosts`): the files ``ssh`` would trust plus sshler's
+            own file, a new host recorded in sshler's file, a changed key refused.
+            A path trusts that file only and refuses any host not in it.
+            ``"ignore"`` checks nothing.
         ssh_config_path: Optional SSH config location.
 
     Returns:
         asyncssh.SSHClientConnection: Live SSH connection instance.
 
     Raises:
+        HostKeyRefusedError: The host's key is not one sshler may trust.
         SSHError: Propagates connection issues through a project-specific type.
     """
 
-    if known_hosts and isinstance(known_hosts, str) and known_hosts.lower() == "ignore":
-        known_hosts_path = None
-    else:
-        known_hosts_path = known_hosts
-
+    ignore = bool(known_hosts) and str(known_hosts).lower() == "ignore"
     args = connection_args(host, user, port, keyfile, ssh_config_path)
     target = host
+    checker: host_keys.HostKeys | None = None
 
     async def open_connection() -> asyncssh.SSHClientConnection:
-        nonlocal target
+        nonlocal target, checker
         # Built in a thread, as asyncssh builds its own: a Match exec command runs here.
-        prepared, resolved = await asyncio.to_thread(_prepared, args)
+        prepared, resolved, trusted_files = await asyncio.to_thread(_prepared, args)
         target = f"{resolved.host}:{resolved.port}"
-        return await asyncssh.connect(
-            **prepared,
-            known_hosts=known_hosts_path,
-            login_timeout=10,  # Fail fast if host is unreachable (default is OS TCP timeout ~30s)
-            keepalive_interval=30,  # Send keepalive every 30 seconds
-            keepalive_count_max=3,  # Give up after 3 failed keepalives (90s total)
+        if ignore:
+            return await _open(prepared, known_hosts=None)
+        if known_hosts:
+            checker = host_keys.HostKeys([str(Path(known_hosts).expanduser())], None)
+        else:
+            checker = host_keys.HostKeys(trusted_files, host_keys.own_file())
+        return await _open(
+            prepared, known_hosts=checker, client_factory=host_keys.client_factory(checker)
         )
 
     try:
@@ -206,11 +222,33 @@ async def connect(
         )
     except TimeoutError as exc:
         raise SSHError(f"Connection to {target} timed out after 10s") from exc
+    except asyncssh.HostKeyNotVerifiable as exc:
+        if checker is not None and checker.refusal:
+            raise HostKeyRefusedError(checker.refusal) from exc
+        if checker is not None and not checker.consulted:
+            # asyncssh opens a ProxyJump connection itself, with the config alone.
+            raise HostKeyRefusedError(
+                f"A jump host on the way to {host} was refused: {exc.reason}. sshler checks "
+                "a jump host against your own known hosts files only: connect to it once "
+                "with `ssh`, which records its key, then try again."
+            ) from exc
+        raise HostKeyRefusedError(str(exc)) from exc
     except (OSError, asyncssh.Error, ValueError) as exc:
         # asyncssh raises ValueError for a config it cannot load: ConfigParseError, a file
         # that is not text, a bad ProxyJump port. None of them is an asyncssh.Error.
         raise SSHError(str(exc)) from exc
     return connection
+
+
+async def _open(prepared: dict[str, Any], **checking: Any) -> asyncssh.SSHClientConnection:
+    """``asyncssh.connect`` with ``prepared``, the host key ``checking`` and the limits."""
+    return await asyncssh.connect(
+        **prepared,
+        **checking,
+        login_timeout=10,  # Fail fast if host is unreachable (default is OS TCP timeout ~30s)
+        keepalive_interval=30,  # Send keepalive every 30 seconds
+        keepalive_count_max=3,  # Give up after 3 failed keepalives (90s total)
+    )
 
 
 async def open_tmux(
