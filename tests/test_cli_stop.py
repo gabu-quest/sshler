@@ -118,9 +118,24 @@ def test_stop_leaves_a_process_that_started_after_the_pid_file_was_written(
     assert capsys.readouterr().out == "sshler is not running\n"
 
 
+def _no_longer_listed(pid: int, seconds: float = 10.0) -> bool:
+    """True once the system no longer lists ``pid``. On Windows a process that has just
+    exited can still be listed for an instant while its ``Popen`` object is held, and
+    psutil then answers for it as for a running one."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            psutil.Process(pid)
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def test_stop_when_the_pid_file_names_a_gone_pid_says_so(pid_file, capsys):
     gone = subprocess.Popen([sys.executable, "-c", "pass"])
     gone.wait(timeout=30)
+    assert _no_longer_listed(gone.pid) is True
     pid_file.write_text(str(gone.pid))
     assert server.stop() == 1
     assert capsys.readouterr().out == "sshler is not running\n"
