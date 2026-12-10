@@ -441,21 +441,25 @@ export interface PingEvent {
   sent_at: number;
 }
 
-// Claude session dashboard — resumable Claude Code conversations on the local box.
-export interface ClaudeSession {
+// Sessions page — resumable Claude, Codex and agy conversations on one box.
+export type AgentTool = "claude" | "codex" | "agy";
+
+export interface AgentSession {
+  tool: AgentTool;
   id: string; // session UUID
   cwd: string;
   title: string;
   last_prompt: string | null;
   last_active: number; // epoch seconds
-  git_branch: string | null;
+  git_branch: string | null; // Claude only
   version: string | null;
-  size_bytes: number;
+  size_bytes: number; // 0 for agy
   project_dir: string;
   repo_root: string | null; // git repo root containing cwd (grouping key)
 }
 
-export interface ClaudeOpenResult {
+export interface AgentOpenResult {
+  tool: AgentTool;
   box: string;
   session_name: string;
   working_directory: string;

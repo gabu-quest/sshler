@@ -27,7 +27,7 @@ sshler/                 ← Python backend (FastAPI)
 ├── state.py            ← SQLite state (sessions, favorites)
 ├── session.py, auth.py ← Session store, auth middleware, rate limiting
 ├── validation.py       ← Path validation
-├── artifacts.py, pdf.py, claude_sessions.py ← Features (see docs/architecture.md)
+├── artifacts.py, pdf.py, *_sessions.py ← Features (see docs/architecture.md)
 └── static/dist/        ← Built Vue SPA (served at /app)
 frontend/src/           ← Vue 3 SPA: views/, components/, stores/ (Pinia), composables/, api/, router/
 tests/                  ← pytest (`test_*.py`), Playwright in `tests/e2e/`
@@ -88,7 +88,7 @@ Key suites: `test_websocket.py`/`test_terminal_websocket.py` (WS), `test_api_v1.
 
 ## Before changing a feature, read its section
 
-`docs/architecture.md` holds the architecture and invariants of: the terminal socket; the shared broadcaster pattern (progress, ping); PDF export; progress bars; local HTML artifacts (the deletion invariant); the diff notebook (immutable notebooks, versioned URL state); ping; the Claude session dashboard (`ts_session_name` must match the `ts` CLI). CLI usage of these features is in `docs/skills/<feature>/SKILL.md`.
+`docs/architecture.md` holds the architecture and invariants of: the terminal socket; the shared broadcaster pattern (progress, ping); PDF export; progress bars; local HTML artifacts (the deletion invariant); the diff notebook (immutable notebooks, versioned URL state); ping; the Sessions page for Claude, Codex and agy (`ts_session_name` must match the `ts` CLI). CLI usage of these features is in `docs/skills/<feature>/SKILL.md`.
 
 ## Environment Variables
 

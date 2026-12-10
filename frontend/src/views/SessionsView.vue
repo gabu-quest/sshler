@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { errorText } from "@/api/apiError";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "@/i18n";
 
 import {
@@ -13,6 +13,7 @@ import {
   NInput,
   NModal,
   NPopover,
+  NSelect,
   NSpin,
   NTag,
   NTimeline,
@@ -37,23 +38,69 @@ import {
   PhTag,
 } from "@phosphor-icons/vue";
 
-import { openClaudeSession } from "@/api/http";
-import type { ClaudeSession } from "@/api/types";
+import { openAgentSession } from "@/api/http";
+import type { AgentSession, AgentTool } from "@/api/types";
+import { useBoxAnswer } from "@/composables/useBoxAnswer";
 import { isString, isStringArray, usePersistedRef } from "@/composables/usePersistedRef";
+import { useAppStore } from "@/stores/app";
 import { useBootstrapStore } from "@/stores/bootstrap";
+import { useBoxesStore } from "@/stores/boxes";
 import {
-  DEFAULT_RESUME_TEMPLATE,
-  useClaudeSessionsStore,
-} from "@/stores/claudeSessions";
+  DEFAULT_RESUME_TEMPLATES,
+  rememberTool,
+  resolveTool,
+  TOOLS,
+  useAgentSessionsStore,
+} from "@/stores/agentSessions";
 import { filesUrl, normalizeDir, openInBackgroundTab, terminalUrl } from "@/utils/dirLinks";
-import { getEmojiForString } from "@/utils/emoji-favicon";
+import { getEmojiForBox, getEmojiForString } from "@/utils/emoji-favicon";
 import { getColorForSession } from "@/utils/sessionName";
 
 const { t } = useI18n();
 const router = useRouter();
+const route = useRoute();
 const message = useMessage();
-const store = useClaudeSessionsStore();
+const store = useAgentSessionsStore();
 const bootstrapStore = useBootstrapStore();
+const appStore = useAppStore();
+const boxesStore = useBoxesStore();
+
+// The box this page reads: ?box=, else the rail's box, else the machine itself.
+const { answer } = useBoxAnswer(
+  () => (Array.isArray(route.query.box) ? route.query.box[0] : route.query.box) || appStore.activeBox || "local",
+  () => boxesStore.items,
+);
+const box = computed(() => {
+  const current = answer.value;
+  return current.kind === "known" ? current.box.name : current.kind === "unknown" ? current.name : "local";
+});
+const boxOptions = computed(() => {
+  const options = boxesStore.items.map((item) => ({
+    label: `${getEmojiForBox(item.name)} ${item.name}`,
+    value: item.name,
+  }));
+  // A box the address names but the list lacks stays selectable, so the page can say what failed.
+  if (!options.some((o) => o.value === box.value)) {
+    options.unshift({ label: `${getEmojiForBox(box.value)} ${box.value}`, value: box.value });
+  }
+  return options;
+});
+
+function pickBox(name: string) {
+  if (name === box.value) return;
+  router.push({ query: { ...route.query, box: name } });
+}
+
+// The tool this page reads: ?tool=, else the last tool used, else Claude.
+const tool = computed<AgentTool>(() => resolveTool(route.query.tool));
+const toolOptions = computed(() =>
+  TOOLS.map((value) => ({ label: t(`agentSessions.tool.${value}`), value })),
+);
+function pickTool(value: AgentTool) {
+  if (value === tool.value) return;
+  router.push({ query: { ...route.query, tool: value } });
+}
+watch(tool, (value) => rememberTool(value), { immediate: true });
 
 const token = computed(
   () => bootstrapStore.token || bootstrapStore.payload?.token || null,
@@ -63,37 +110,41 @@ const filter = usePersistedRef<string>("sshler:claude:filter", "", isString);
 const resumingId = ref<string | null>(null);
 
 // Global resume-command template (draft edited in the header popover).
-const globalDraft = ref(store.resumeTemplate);
+const defaultTemplate = computed(() => DEFAULT_RESUME_TEMPLATES[tool.value]);
+const globalDraft = ref(store.globalTemplate(tool.value));
+watch(tool, (value) => {
+  globalDraft.value = store.globalTemplate(value);
+});
 function saveGlobalTemplate() {
-  store.setGlobalTemplate(globalDraft.value);
-  globalDraft.value = store.resumeTemplate;
-  message.success(t("claudeSessions.command.saved"));
+  store.setGlobalTemplate(tool.value, globalDraft.value);
+  globalDraft.value = store.globalTemplate(tool.value);
+  message.success(t("agentSessions.command.saved"));
 }
 function resetGlobalTemplate() {
-  store.setGlobalTemplate(DEFAULT_RESUME_TEMPLATE);
-  globalDraft.value = store.resumeTemplate;
+  store.setGlobalTemplate(tool.value, defaultTemplate.value);
+  globalDraft.value = store.globalTemplate(tool.value);
 }
 
 // Per-session override editor (single modal, reused per row).
 const showOverrideEditor = ref(false);
-const editingSession = ref<ClaudeSession | null>(null);
+const editingSession = ref<AgentSession | null>(null);
 const overrideDraft = ref("");
-function openOverrideEditor(session: ClaudeSession) {
+function openOverrideEditor(session: AgentSession) {
   editingSession.value = session;
-  overrideDraft.value = store.resumeOverrides[session.id] ?? "";
+  overrideDraft.value = store.overrideFor(session.tool, session.id);
   showOverrideEditor.value = true;
 }
 function saveOverride() {
-  if (editingSession.value) store.setOverride(editingSession.value.id, overrideDraft.value);
+  if (editingSession.value) store.setOverride(editingSession.value.tool, editingSession.value.id, overrideDraft.value);
   showOverrideEditor.value = false;
 }
 function clearOverride() {
-  if (editingSession.value) store.setOverride(editingSession.value.id, null);
+  if (editingSession.value) store.setOverride(editingSession.value.tool, editingSession.value.id, null);
   overrideDraft.value = "";
   showOverrideEditor.value = false;
 }
 
-const filtered = computed<ClaudeSession[]>(() => {
+const filtered = computed<AgentSession[]>(() => {
   const query = filter.value.trim().toLowerCase();
   if (!query) return store.sessions;
   return store.sessions.filter((session) => {
@@ -118,21 +169,23 @@ interface SessionGroup {
   color: string; // deterministic accent per repo
   totalBytes: number; // summed transcript size across the repo's sessions
   lastActive: number; // most-recent activity in the repo
-  sessions: ClaudeSession[];
+  sessions: AgentSession[];
 }
 
 /** Last path segment of a directory (the human-readable repo/dir name). */
 function baseName(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return (idx >= 0 ? trimmed.slice(idx + 1) : trimmed) || path;
 }
 
-/** Subdirectory of a session relative to its repo root, or "" if at the root. */
-function subdirLabel(session: ClaudeSession): string {
-  const root = session.repo_root;
-  if (!root || !session.cwd || session.cwd === root) return "";
-  return session.cwd.startsWith(`${root}/`) ? session.cwd.slice(root.length + 1) : "";
+/** Subdirectory of a session relative to its repo root, or "" if at the root. Both
+ *  paths are compared with "/" only: on Windows a cwd may be C:/x and its root C:\x. */
+function subdirLabel(session: AgentSession): string {
+  const root = session.repo_root?.replace(/\\/g, "/").replace(/\/+$/, "");
+  const cwd = session.cwd?.replace(/\\/g, "/");
+  if (!root || !cwd || cwd === root) return "";
+  return cwd.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : "";
 }
 
 function formatSize(bytes: number): string {
@@ -159,7 +212,7 @@ function recencyType(ts: number): TimelineType {
  */
 const groups = computed<SessionGroup[]>(() => {
   const order: string[] = [];
-  const map = new Map<string, ClaudeSession[]>();
+  const map = new Map<string, AgentSession[]>();
   const realFolders = new Set<string>();
   for (const session of filtered.value) {
     const folder = session.repo_root || session.cwd;
@@ -178,8 +231,8 @@ const groups = computed<SessionGroup[]>(() => {
       folder: realFolders.has(key) ? normalizeDir(key) : null,
       label: baseName(key),
       // Match the directory emoji used across the app (favicon, favorites,
-      // command palette): keyed by `local:<path>`.
-      emoji: getEmojiForString(`local:${key}`),
+      // command palette): keyed by `<box>:<path>`.
+      emoji: getEmojiForString(`${box.value}:${key}`),
       color: getColorForSession(key),
       totalBytes: sessions.reduce((sum, s) => sum + s.size_bytes, 0),
       lastActive: sessions.reduce((max, s) => Math.max(max, s.last_active), 0),
@@ -234,10 +287,7 @@ function formatRelative(ts: number): string {
 }
 
 async function handleRefresh() {
-  await store.refresh(token.value);
-  if (store.error) {
-    message.error(t("claudeSessions.load_error", { reason: store.error }));
-  }
+  await store.refresh(token.value, box.value, tool.value);
 }
 
 /**
@@ -245,18 +295,20 @@ async function handleRefresh() {
  * the background and stays on this list; `navigate: true` also switches to the
  * terminal. Either way the window is created + the resume command is typed.
  */
-async function handleResume(session: ClaudeSession, navigate = false) {
+async function handleResume(session: AgentSession, navigate = false) {
   resumingId.value = session.id;
   try {
-    const result = await openClaudeSession(
+    const result = await openAgentSession(
+      session.tool,
       session.id,
       token.value,
-      store.templateFor(session.id),
+      store.templateFor(session.tool, session.id),
+      box.value,
     );
     if (result.already_open) {
-      message.info(t("claudeSessions.already_open", { dir: result.session_name }));
+      message.info(t("agentSessions.already_open", { dir: result.session_name }));
     } else {
-      message.success(t("claudeSessions.opened", { name: result.session_name }));
+      message.success(t("agentSessions.opened", { name: result.session_name }));
     }
     if (navigate) {
       router.push({
@@ -275,19 +327,33 @@ async function handleResume(session: ClaudeSession, navigate = false) {
   }
 }
 
-async function handleCopy(session: ClaudeSession) {
-  const command = `claude --resume ${session.id}`;
+async function handleCopy(session: AgentSession) {
+  const command = store.templateFor(session.tool, session.id).replace("{id}", session.id);
   try {
     await navigator.clipboard.writeText(command);
-    message.success(t("claudeSessions.copied"));
+    message.success(t("agentSessions.copied"));
   } catch {
-    message.error(t("claudeSessions.copy_failed", { command }));
+    message.error(t("agentSessions.copy_failed", { command }));
   }
 }
 
 const onFocus = () => handleRefresh();
 
+// Like Files and Terminal, the page tells the rail which box it is on.
+watch(
+  box,
+  (name) => {
+    appStore.activeBox = name;
+  },
+  { immediate: true },
+);
+// A new box or tool reloads the list; no other box or tool is contacted.
+watch([box, tool], () => handleRefresh());
+
 onMounted(() => {
+  if (!boxesStore.items.length && !boxesStore.loading) {
+    void boxesStore.load(token.value);
+  }
   handleRefresh();
   window.addEventListener("focus", onFocus);
 });
@@ -302,14 +368,32 @@ onUnmounted(() => {
     <header class="claude-view__header">
       <div class="claude-view__title">
         <NIcon size="22" :component="PhRobot" />
-        <h1>{{ t("claudeSessions.title") }}</h1>
+        <h1>{{ t("agentSessions.title") }}</h1>
       </div>
       <div class="claude-view__meta">
+        <NSelect
+          :value="tool"
+          size="small"
+          class="claude-view__tool"
+          :options="toolOptions"
+          :placeholder="t('agentSessions.tool')"
+          data-testid="sessions-tool"
+          @update:value="pickTool"
+        />
+        <NSelect
+          :value="box"
+          size="small"
+          class="claude-view__box"
+          :options="boxOptions"
+          :placeholder="t('agentSessions.box')"
+          data-testid="claude-box"
+          @update:value="pickBox"
+        />
         <span class="claude-view__count">
           {{ t(
             store.sessions.length === 1
-              ? "claudeSessions.session_count_one"
-              : "claudeSessions.session_count",
+              ? "agentSessions.session_count_one"
+              : "agentSessions.session_count",
             { n: store.sessions.length },
           ) }}
         </span>
@@ -318,7 +402,7 @@ onUnmounted(() => {
             <NButton
               size="small"
               quaternary
-              :title="t('claudeSessions.command.global_label')"
+              :title="t('agentSessions.command.global_label')"
               data-testid="claude-global-cmd"
             >
               <template #icon>
@@ -327,22 +411,22 @@ onUnmounted(() => {
             </NButton>
           </template>
           <div class="claude-cmd-pop">
-            <div class="claude-cmd-pop__label">{{ t("claudeSessions.command.global_label") }}</div>
+            <div class="claude-cmd-pop__label">{{ t("agentSessions.command.global_label") }}</div>
             <NInput
               v-model:value="globalDraft"
-              :placeholder="DEFAULT_RESUME_TEMPLATE"
+              :placeholder="defaultTemplate"
               data-testid="claude-global-cmd-input"
             />
-            <div class="claude-cmd-pop__hint">{{ t("claudeSessions.command.hint") }}</div>
+            <div class="claude-cmd-pop__hint">{{ t("agentSessions.command.hint") }}</div>
             <div class="claude-cmd-pop__actions">
               <NButton size="tiny" quaternary @click="resetGlobalTemplate">
                 <template #icon>
                   <NIcon :component="PhArrowCounterClockwise" />
                 </template>
-                {{ t("claudeSessions.command.reset") }}
+                {{ t("agentSessions.command.reset") }}
               </NButton>
               <NButton size="tiny" type="primary" @click="saveGlobalTemplate">
-                {{ t("claudeSessions.command.save") }}
+                {{ t("agentSessions.command.save") }}
               </NButton>
             </div>
           </div>
@@ -361,14 +445,14 @@ onUnmounted(() => {
         v-model:value="filter"
         clearable
         data-testid="claude-filter"
-        :placeholder="t('claudeSessions.filter_placeholder')"
+        :placeholder="t('agentSessions.filter_placeholder')"
         class="claude-view__filter"
       />
       <NButton
         size="small"
         quaternary
         :disabled="isEmpty"
-        :title="t('claudeSessions.expand_all')"
+        :title="t('agentSessions.expand_all')"
         data-testid="claude-expand-all"
         @click="expandAll"
       >
@@ -380,7 +464,7 @@ onUnmounted(() => {
         size="small"
         quaternary
         :disabled="isEmpty"
-        :title="t('claudeSessions.collapse_all')"
+        :title="t('agentSessions.collapse_all')"
         data-testid="claude-collapse-all"
         @click="collapseAll"
       >
@@ -394,16 +478,28 @@ onUnmounted(() => {
       <NSpin />
     </div>
 
+    <div v-else-if="store.error" class="claude-view__center claude-view__failure" data-testid="claude-failure">
+      <span class="claude-view__failure-text">{{ store.error }}</span>
+      <NButton
+        v-if="store.errorReason === 'unreachable'"
+        size="small"
+        data-testid="claude-retry"
+        @click="handleRefresh"
+      >
+        {{ t("agentSessions.retry") }}
+      </NButton>
+    </div>
+
     <div v-else-if="isEmpty" class="claude-view__center">
-      <NEmpty :description="t('claudeSessions.empty')">
+      <NEmpty :description="t(`agentSessions.empty.${tool}`)">
         <template #extra>
-          <code class="claude-view__hint">{{ t("claudeSessions.empty_hint") }}</code>
+          <code class="claude-view__hint">{{ t(`agentSessions.empty_hint.${tool}`) }}</code>
         </template>
       </NEmpty>
     </div>
 
     <div v-else-if="hasNoMatch" class="claude-view__center">
-      <NEmpty :description="t('claudeSessions.no_match', { query: filter })" />
+      <NEmpty :description="t('agentSessions.no_match', { query: filter })" />
     </div>
 
     <div v-else class="claude-view__groups">
@@ -426,33 +522,40 @@ onUnmounted(() => {
           <template #header-extra>
             <span v-if="group.folder" class="claude-group__links">
               <a
-                :href="terminalUrl('local', group.folder)"
+                :href="terminalUrl(box, group.folder)"
                 class="claude-group__btn claude-group__btn--accent"
                 :title="t('overview.terminal')"
                 :aria-label="t('overview.terminal')"
-                @click.stop="openInBackgroundTab($event, terminalUrl('local', group.folder))"
+                @click.stop="openInBackgroundTab($event, terminalUrl(box, group.folder))"
                 @keydown.stop
               >
                 <NIcon size="14"><PhTerminal weight="duotone" /></NIcon>
               </a>
               <a
-                :href="filesUrl('local', group.folder)"
+                :href="filesUrl(box, group.folder)"
                 class="claude-group__btn"
                 :title="t('overview.files')"
                 :aria-label="t('overview.files')"
-                @click.stop="openInBackgroundTab($event, filesUrl('local', group.folder))"
+                @click.stop="openInBackgroundTab($event, filesUrl(box, group.folder))"
                 @keydown.stop
               >
                 <NIcon size="14"><PhFolderOpen weight="duotone" /></NIcon>
               </a>
             </span>
             <span class="claude-group__summary">
-              {{ t(
-                group.sessions.length === 1
-                  ? "claudeSessions.group.summary_one"
-                  : "claudeSessions.group.summary",
-                { n: group.sessions.length, size: formatSize(group.totalBytes) },
-              ) }}
+              {{ group.totalBytes > 0
+                ? t(
+                  group.sessions.length === 1
+                    ? "agentSessions.group.summary_one"
+                    : "agentSessions.group.summary",
+                  { n: group.sessions.length, size: formatSize(group.totalBytes) },
+                )
+                : t(
+                  group.sessions.length === 1
+                    ? "agentSessions.session_count_one"
+                    : "agentSessions.session_count",
+                  { n: group.sessions.length },
+                ) }}
             </span>
           </template>
 
@@ -470,7 +573,7 @@ onUnmounted(() => {
                   </div>
                   <div class="claude-row__sub">
                     <span class="claude-row__time">{{
-                      t("claudeSessions.last_active", { time: formatRelative(session.last_active) })
+                      t("agentSessions.last_active", { time: formatRelative(session.last_active) })
                     }}</span>
                     <NTag
                       v-if="subdirLabel(session)"
@@ -478,7 +581,7 @@ onUnmounted(() => {
                       round
                       type="info"
                       :bordered="false"
-                      :title="`${t('claudeSessions.meta.subdir')}: ${session.cwd}`"
+                      :title="`${t('agentSessions.meta.subdir')}: ${session.cwd}`"
                     >
                       <template #icon>
                         <NIcon :component="PhFolder" />
@@ -497,10 +600,11 @@ onUnmounted(() => {
                       {{ session.git_branch }}
                     </NTag>
                     <NTag
+                      v-if="session.size_bytes > 0"
                       size="small"
                       round
                       :bordered="false"
-                      :title="t('claudeSessions.meta.size')"
+                      :title="t('agentSessions.meta.size')"
                     >
                       <template #icon>
                         <NIcon :component="PhFileText" />
@@ -512,7 +616,7 @@ onUnmounted(() => {
                       size="small"
                       round
                       :bordered="false"
-                      :title="t('claudeSessions.meta.version')"
+                      :title="t('agentSessions.meta.version')"
                     >
                       <template #icon>
                         <NIcon :component="PhTag" />
@@ -520,14 +624,14 @@ onUnmounted(() => {
                       v{{ session.version }}
                     </NTag>
                     <NTag
-                      v-if="store.hasOverride(session.id)"
+                      v-if="store.hasOverride(session.tool, session.id)"
                       size="small"
                       type="warning"
                       round
                       :bordered="false"
-                      :title="t('claudeSessions.command.custom_badge')"
+                      :title="t('agentSessions.command.custom_badge')"
                     >
-                      {{ t("claudeSessions.command.custom_badge") }}
+                      {{ t("agentSessions.command.custom_badge") }}
                     </NTag>
                   </div>
                   <div
@@ -543,21 +647,21 @@ onUnmounted(() => {
                     size="small"
                     type="primary"
                     :loading="resumingId === session.id"
-                    :title="t('claudeSessions.resume_here_hint')"
+                    :title="t('agentSessions.resume_here_hint')"
                     :data-testid="`resume-${session.id}`"
                     @click="handleResume(session, false)"
                   >
                     <template #icon>
                       <NIcon :component="PhPlay" />
                     </template>
-                    {{ resumingId === session.id ? t("claudeSessions.resuming") : t("claudeSessions.resume") }}
+                    {{ resumingId === session.id ? t("agentSessions.resuming") : t("agentSessions.resume") }}
                   </NButton>
                   <NButton
                     size="small"
                     secondary
                     type="primary"
                     :disabled="resumingId === session.id"
-                    :title="t('claudeSessions.resume_open')"
+                    :title="t('agentSessions.resume_open')"
                     :data-testid="`resume-open-${session.id}`"
                     @click="handleResume(session, true)"
                   >
@@ -568,7 +672,7 @@ onUnmounted(() => {
                   <NButton
                     size="small"
                     quaternary
-                    :title="t('claudeSessions.copy_command')"
+                    :title="t('agentSessions.copy_command')"
                     @click="handleCopy(session)"
                   >
                     <template #icon>
@@ -578,8 +682,8 @@ onUnmounted(() => {
                   <NButton
                     size="small"
                     quaternary
-                    :type="store.hasOverride(session.id) ? 'warning' : 'default'"
-                    :title="t('claudeSessions.command.edit')"
+                    :type="store.hasOverride(session.tool, session.id) ? 'warning' : 'default'"
+                    :title="t('agentSessions.command.edit')"
                     :data-testid="`cmd-${session.id}`"
                     @click="openOverrideEditor(session)"
                   >
@@ -598,24 +702,24 @@ onUnmounted(() => {
     <NModal
       v-model:show="showOverrideEditor"
       preset="card"
-      :title="t('claudeSessions.command.override_title')"
+      :title="t('agentSessions.command.override_title')"
       style="max-width: 460px"
     >
       <div class="claude-cmd-pop">
         <div v-if="editingSession" class="claude-cmd-pop__sub">{{ editingSession.title }}</div>
         <NInput
           v-model:value="overrideDraft"
-          :placeholder="store.resumeTemplate"
+          :placeholder="editingSession ? store.globalTemplate(editingSession.tool) : ''"
           data-testid="claude-override-input"
         />
-        <div class="claude-cmd-pop__hint">{{ t("claudeSessions.command.hint") }}</div>
-        <div class="claude-cmd-pop__hint">{{ t("claudeSessions.command.override_help") }}</div>
+        <div class="claude-cmd-pop__hint">{{ t("agentSessions.command.hint") }}</div>
+        <div class="claude-cmd-pop__hint">{{ t("agentSessions.command.override_help") }}</div>
         <div class="claude-cmd-pop__actions">
           <NButton size="small" quaternary @click="clearOverride">
-            {{ t("claudeSessions.command.use_global") }}
+            {{ t("agentSessions.command.use_global") }}
           </NButton>
           <NButton size="small" type="primary" data-testid="claude-override-save" @click="saveOverride">
-            {{ t("claudeSessions.command.save") }}
+            {{ t("agentSessions.command.save") }}
           </NButton>
         </div>
       </div>
@@ -657,6 +761,19 @@ onUnmounted(() => {
   align-items: center;
   gap: 12px;
   font-size: 13px;
+}
+.claude-view__tool {
+  width: 120px;
+}
+.claude-view__box {
+  min-width: 160px;
+}
+.claude-view__failure {
+  align-items: center;
+  gap: 12px;
+}
+.claude-view__failure-text {
+  color: var(--error);
 }
 .claude-view__count {
   opacity: 0.7;

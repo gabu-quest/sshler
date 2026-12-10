@@ -330,24 +330,6 @@ def parse_pane_list(text: str) -> list[tuple[int, int, str, str]]:
     return panes
 
 
-async def list_local_window_names(session: str) -> set[str]:
-    """Return the set of window names in a local ``ts`` session (empty if none)."""
-    cmd = local_tmux_command(session) + [
-        "list-windows",
-        "-t",
-        session,
-        "-F",
-        "#{window_name}",
-    ]
-    try:
-        returncode, stdout, _ = await run_bounded(cmd, SOCKET_TIMEOUT)
-        if returncode == 0:
-            return _session_names(stdout)
-    except (TimeoutError, Exception) as exc:
-        logger.debug("list_local_window_names(%s) failed: %s", session, exc)
-    return set()
-
-
 async def record_ts_history(session: str, directory: str) -> None:
     """Record a session in ts history so it appears in ``ts``'s fzf picker.
 
@@ -488,10 +470,28 @@ async def _configure_tmux_bindings(session_name: str) -> None:
 
     Idempotent — safe to call on every connection.
     """
-    await _run_local_tmux_command(
-        session_name, ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"]
-    )
+    for args in tmux_session_setup_args(session_name):
+        await _run_local_tmux_command(session_name, args)
+
+
+def tmux_session_setup_args(session_name: str) -> list[list[str]]:
+    """The tmux commands (each its argument words) that set up a session, the one
+    owner of them: ``_configure_tmux_bindings`` runs them on this machine, and a
+    remote box gets them through ``remote_tmux_command``. Ctrl+B c in the pane's
+    folder, and the session's status-bar colour."""
     color = _tmux_color_for_session(session_name)
-    await _run_local_tmux_command(
-        session_name, ["set-option", "-t", session_name, "status-style", f"bg={color},fg=colour231"]
-    )
+    return [
+        ["bind-key", "c", "new-window", "-c", "#{pane_current_path}"],
+        ["set-option", "-t", session_name, "status-style", f"bg={color},fg=colour231"],
+    ]
+
+
+# Records a session in the box's ts history when the box has ``ts-add`` (what
+# ``record_ts_history`` does on this machine); a box without it records nothing and
+# exits 0. A fixed text; the session and folder are its arguments, never its text.
+_REMOTE_TS_HISTORY = 'command -v ts-add >/dev/null 2>&1 || exit 0; exec ts-add "$1" "$2"'
+
+
+def remote_ts_history_words(session: str, directory: str) -> list[str]:
+    """The words of the command that records ``session`` in a remote box's ts history."""
+    return ["sh", "-c", _REMOTE_TS_HISTORY, "sh", session, directory]

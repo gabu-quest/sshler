@@ -834,39 +834,46 @@ export async function renameSession(
   );
 }
 
-// --- Claude session dashboard -------------------------------------------- //
+// --- Sessions page (Claude, Codex, agy) ---------------------------------- //
 
-export async function fetchClaudeSessions(
+export async function fetchAgentSessions(
   token: string | null,
+  tool: import("./types").AgentTool,
+  box?: string | null,
   limit?: number,
   sinceDays?: number,
-): Promise<import("./types").ClaudeSession[]> {
+): Promise<import("./types").AgentSession[]> {
   const params = new URLSearchParams();
+  params.set("tool", tool);
+  if (box) params.set("box", box);
   if (limit != null) params.set("limit", String(limit));
   if (sinceDays != null) params.set("since_days", String(sinceDays));
-  const qs = params.toString() ? `?${params.toString()}` : "";
-  return apiFetch<import("./types").ClaudeSession[]>(
-    `${API_BASE}/claude/sessions${qs}`,
+  return apiFetch<import("./types").AgentSession[]>(
+    `${API_BASE}/agent-sessions?${params.toString()}`,
     { headers: buildHeaders(token) },
   );
 }
 
-export async function openClaudeSession(
+export async function openAgentSession(
+  tool: import("./types").AgentTool,
   sessionId: string,
   token: string | null,
   commandTemplate?: string | null,
-): Promise<import("./types").ClaudeOpenResult> {
+  box?: string | null,
+): Promise<import("./types").AgentOpenResult> {
   const hasTemplate = commandTemplate != null && commandTemplate.trim() !== "";
-  return apiFetch<import("./types").ClaudeOpenResult>(
-    `${API_BASE}/claude/sessions/${encodeURIComponent(sessionId)}/open`,
+  const body: Record<string, string> = {};
+  if (hasTemplate) body.command_template = commandTemplate as string;
+  if (box) body.box = box;
+  const hasBody = Object.keys(body).length > 0;
+  return apiFetch<import("./types").AgentOpenResult>(
+    `${API_BASE}/agent-sessions/${encodeURIComponent(tool)}/${encodeURIComponent(sessionId)}/open`,
     {
       method: "POST",
-      headers: hasTemplate
+      headers: hasBody
         ? { ...buildHeaders(token), "Content-Type": "application/json" }
         : buildHeaders(token),
-      body: hasTemplate
-        ? JSON.stringify({ command_template: commandTemplate })
-        : undefined,
+      body: hasBody ? JSON.stringify(body) : undefined,
     },
   );
 }

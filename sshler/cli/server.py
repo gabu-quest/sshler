@@ -5,15 +5,19 @@ import os
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 
 import psutil
 import uvicorn
+from uvicorn.config import STARTUP_FAILURE
+from uvicorn.supervisors import ChangeReload
 
 from ..webapp import ServerSettings, make_app
 from . import runtime_token
@@ -58,6 +62,41 @@ def _read_pid() -> int | None:
     except (OSError, ValueError, psutil.Error):
         return None
     return pid if started <= written + 1.0 else None
+
+
+class _ClaimingServer(uvicorn.Server):
+    """A uvicorn server that calls ``on_started`` once it holds its port. uvicorn's start-up
+    exits the process (``STARTUP_FAILURE``) when the port is taken, so ``on_started`` never
+    runs for a server that did not start."""
+
+    def __init__(self, config: uvicorn.Config, on_started: Callable[[], None]) -> None:
+        super().__init__(config)
+        self._on_started = on_started
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        self._on_started()
+
+
+def _run(config: uvicorn.Config, claim: Callable[[], None]) -> None:
+    """Serve ``config`` until it stops, calling ``claim`` once the port is held; a port
+    that cannot be taken exits with uvicorn's ``STARTUP_FAILURE`` before ``claim``."""
+    server = _ClaimingServer(config, claim)
+    try:
+        if config.reload:
+            # The reloader binds the port here (it exits with a start-up failure when the
+            # port is taken) and hands the socket to each server child it starts.
+            sock = config.bind_socket()
+            claim()
+            ChangeReload(config, target=uvicorn.Server(config).run, sockets=[sock]).run()
+            return
+        server.run()
+    except KeyboardInterrupt:
+        # uvicorn shuts down on Ctrl+C, then raises SIGINT again for its caller; a stop
+        # asked for is not an error (as in ``uvicorn.run``).
+        return
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)
 
 
 def _remove_pid() -> None:
@@ -435,19 +474,23 @@ def serve(
     if open_browser and host in {"127.0.0.1", "localhost"}:
         _open_browser_later(application_url)
 
-    # Write PID file for status/stop commands
-    _write_pid()
+    claimed = False
 
-    # Cache the active token so local `sshler progress` calls can find it
-    # without needing the user to copy/paste from stdout into an env var.
-    runtime_token._write_runtime_token(csrf_token)
-
-    print(f"[sshler] listening on {application_url}")
-    print(f"[sshler] X-SSHLER-TOKEN={settings.csrf_token}")
-    if basic_auth:
-        print(f"[sshler] Basic auth enabled for user '{basic_auth[0]}'")
-    if settings.allow_origins:
-        print(f"[sshler] Additional allowed origins: {', '.join(settings.allow_origins)}")
+    def claim() -> None:
+        """Called once this process holds the port: the pid file (for status and stop) and
+        the token cache (for local `sshler progress` calls) now name this server. Before
+        that, a second serve that cannot take the port would overwrite the running server's
+        files and then remove the pid file on its way out."""
+        nonlocal claimed
+        _write_pid()
+        claimed = True
+        runtime_token._write_runtime_token(csrf_token)
+        print(f"[sshler] listening on {application_url}")
+        print(f"[sshler] X-SSHLER-TOKEN={settings.csrf_token}")
+        if basic_auth:
+            print(f"[sshler] Basic auth enabled for user '{basic_auth[0]}'")
+        if settings.allow_origins:
+            print(f"[sshler] Additional allowed origins: {', '.join(settings.allow_origins)}")
 
     try:
         if reload:
@@ -461,7 +504,7 @@ def serve(
                 "artifact_port": settings.artifact_port,
             }
             os.environ[_RELOAD_ENV_KEY] = json.dumps(payload)
-            uvicorn.run(
+            config = uvicorn.Config(
                 "sshler.cli.server:_reload_app",
                 host=host,
                 port=port,
@@ -473,7 +516,7 @@ def serve(
                 loop=_EVENT_LOOP,
             )
         else:
-            uvicorn.run(
+            config = uvicorn.Config(
                 fastapi_application,
                 host=host,
                 port=port,
@@ -481,8 +524,10 @@ def serve(
                 log_level=log_level,
                 loop=_EVENT_LOOP,
             )
+        _run(config, claim)
     finally:
-        _remove_pid()
+        if claimed:
+            _remove_pid()
 
 
 def fix_frontend():

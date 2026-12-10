@@ -3,25 +3,40 @@ import { createPinia, setActivePinia } from "pinia";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "vue";
 
-import type { ClaudeSession } from "@/api/types";
+import type { AgentSession } from "@/api/types";
 import { createI18n } from "@/i18n";
-import ClaudeSessionsView from "./ClaudeSessionsView.vue";
+import SessionsView from "./SessionsView.vue";
 
-const { pushMock } = vi.hoisted(() => ({ pushMock: vi.fn() }));
-
-vi.mock("vue-router", () => ({
-  useRouter: () => ({ push: pushMock }),
+const { pushMock, routeState } = vi.hoisted(() => ({
+  pushMock: vi.fn(),
+  routeState: { query: {} as Record<string, string> },
 }));
+
+vi.mock("vue-router", async () => {
+  const { reactive } = await import("vue");
+  const route = reactive(routeState);
+  return {
+    useRouter: () => ({
+      push: (to: { query?: Record<string, string> }) => {
+        pushMock(to);
+        // A push of a query changes the address, like the real router.
+        if (to.query && !("name" in to)) route.query = to.query;
+      },
+    }),
+    useRoute: () => route,
+  };
+});
 
 vi.mock("@/api/http", () => ({
-  fetchClaudeSessions: vi.fn(),
-  openClaudeSession: vi.fn(),
+  fetchAgentSessions: vi.fn(),
+  openAgentSession: vi.fn(),
+  fetchBoxes: vi.fn().mockResolvedValue([]),
 }));
 
-import { fetchClaudeSessions, openClaudeSession } from "@/api/http";
+import { fetchAgentSessions, openAgentSession } from "@/api/http";
 
-const mockFetch = vi.mocked(fetchClaudeSessions);
-const mockOpen = vi.mocked(openClaudeSession);
+const mockFetch = vi.mocked(fetchAgentSessions);
+const mockOpen = vi.mocked(openAgentSession);
 
 vi.mock("naive-ui", () => {
   const stub = (template: string, props: string[] = []) => ({ props, template });
@@ -31,8 +46,12 @@ vi.mock("naive-ui", () => {
       "description",
     ]),
     NButton: stub(
-      '<button class="stub-button" :data-loading="loading" @click="$emit(\'click\')"><slot name="icon" /><slot /></button>',
+      '<button class="stub-button" :data-loading="loading" :data-type="type" @click="$emit(\'click\')"><slot name="icon" /><slot /></button>',
       ["loading", "type"],
+    ),
+    NSelect: stub(
+      '<select class="stub-select" :value="value" @change="$emit(\'update:value\', $event.target.value)"><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select>',
+      ["value", "options", "placeholder", "size"],
     ),
     NInput: stub(
       '<input class="stub-input" :value="value" @input="$emit(\'update:value\', $event.target.value)" />',
@@ -89,8 +108,9 @@ const i18nPlugin = {
   },
 };
 
-function makeSession(id: string, over: Partial<ClaudeSession> = {}): ClaudeSession {
+function makeSession(id: string, over: Partial<AgentSession> = {}): AgentSession {
   return {
+    tool: "claude",
     id,
     cwd: "/proj",
     title: `Title ${id}`,
@@ -106,16 +126,25 @@ function makeSession(id: string, over: Partial<ClaudeSession> = {}): ClaudeSessi
 }
 
 function mountView() {
-  return render(ClaudeSessionsView, { global: { plugins: [i18nPlugin] } });
+  return render(SessionsView, { global: { plugins: [i18nPlugin] } });
 }
 
-describe("ClaudeSessionsView", () => {
+describe("SessionsView", () => {
   beforeEach(() => {
     localStorage.clear();
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+    })) as unknown as typeof window.matchMedia;
     setActivePinia(createPinia());
     mockFetch.mockReset();
     mockOpen.mockReset();
     pushMock.mockReset();
+    routeState.query = {};
   });
 
   it("renders a row per session with its title", async () => {
@@ -163,6 +192,7 @@ describe("ClaudeSessionsView", () => {
       box: "local",
       session_name: "proj",
       working_directory: "/proj",
+      tool: "claude",
       window: "cl-a1b2c3",
       already_open: false,
     });
@@ -174,7 +204,7 @@ describe("ClaudeSessionsView", () => {
     await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
 
     // Resume sends the resolved command template (default here)…
-    expect(mockOpen).toHaveBeenCalledWith("a", null, "claude --resume {id}");
+    expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claude --resume {id}", "local");
     // …and does NOT navigate away — the user stays in the list.
     expect(pushMock).not.toHaveBeenCalled();
   });
@@ -185,6 +215,7 @@ describe("ClaudeSessionsView", () => {
       box: "local",
       session_name: "proj",
       working_directory: "/proj",
+      tool: "claude",
       window: "cl-a1b2c3",
       already_open: false,
     });
@@ -195,7 +226,7 @@ describe("ClaudeSessionsView", () => {
     await fireEvent.click(screen.getByTestId("resume-open-a"));
     await vi.waitFor(() => expect(pushMock).toHaveBeenCalled());
 
-    expect(mockOpen).toHaveBeenCalledWith("a", null, "claude --resume {id}");
+    expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claude --resume {id}", "local");
     expect(pushMock).toHaveBeenCalledWith({
       name: "terminal",
       query: { box: "local", dir: "/proj", session: "proj" },
@@ -230,6 +261,24 @@ describe("ClaudeSessionsView", () => {
     expect(screen.getByText("worker")).toBeTruthy();
   });
 
+  it("tags the subfolder when the cwd and the repo root use different slashes (Windows)", async () => {
+    // agy records a cwd as C:/..., while the repo root of a Windows box is C:\...
+    mockFetch.mockResolvedValue([
+      makeSession("a", { title: "at root", cwd: "C:/Users/me/proj", repo_root: "C:\\Users\\me\\proj" }),
+      makeSession("b", {
+        title: "in subdir",
+        cwd: "C:/Users/me/proj/worker/api",
+        repo_root: "C:\\Users\\me\\proj",
+      }),
+    ]);
+
+    const screen = mountView();
+    const rows = await screen.findAllByTestId("claude-session");
+
+    expect(rows).toHaveLength(2);
+    expect(screen.getByText("worker/api")).toBeTruthy();
+  });
+
   it("splits sessions from different repos into separate groups", async () => {
     mockFetch.mockResolvedValue([
       makeSession("a", { title: "one", cwd: "/work/alpha", repo_root: "/work/alpha" }),
@@ -243,6 +292,103 @@ describe("ClaudeSessionsView", () => {
     expect(groupLabels).toEqual(["alpha", "beta"]);
   });
 
+  describe("the tool switch", () => {
+    const codexOpen = {
+      box: "local",
+      session_name: "proj",
+      working_directory: "/proj",
+      tool: "codex" as const,
+      window: "cx-a1b2c3",
+      already_open: false,
+    };
+
+    it("starts on ?tool=, else the last tool used, else claude", async () => {
+      mockFetch.mockResolvedValue([]);
+      routeState.query = { tool: "agy" };
+      let screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "agy", "local"));
+      screen.unmount();
+
+      routeState.query = {};
+      localStorage.setItem("sshler:sessions:tool", "codex");
+      screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "codex", "local"));
+      screen.unmount();
+
+      localStorage.clear();
+      screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "local"));
+    });
+
+    it("the switch changes ?tool=, refetches, empties the list and drops a late answer", async () => {
+      let resolveOld: (rows: AgentSession[]) => void = () => {};
+      mockFetch.mockImplementationOnce(
+        () => new Promise<AgentSession[]>((resolve) => (resolveOld = resolve)),
+      );
+      const screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "local"));
+
+      mockFetch.mockResolvedValueOnce([
+        makeSession("x", { tool: "codex", title: "Codex row" }),
+      ]);
+      await fireEvent.update(screen.getByTestId("sessions-tool") as HTMLSelectElement, "codex");
+
+      expect(pushMock).toHaveBeenCalledWith({ query: { tool: "codex" } });
+      await screen.findByText("Codex row");
+      expect(mockFetch).toHaveBeenLastCalledWith(null, "codex", "local");
+      expect(localStorage.getItem("sshler:sessions:tool")).toBe("codex");
+
+      resolveOld([makeSession("o", { title: "Late Claude row" })]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(screen.queryByText("Late Claude row")).toBeNull();
+      expect(screen.getByText("Codex row")).toBeTruthy();
+    });
+
+    it("says in one line that this tool has no sessions on the box", async () => {
+      routeState.query = { tool: "codex" };
+      mockFetch.mockResolvedValue([]);
+      const screen = mountView();
+      await screen.findByText("No Codex sessions on this box");
+    });
+
+    it("resume sends the tool, and that tool's own template", async () => {
+      routeState.query = { tool: "codex" };
+      localStorage.setItem(
+        "sshler:sessions:resumeTemplates",
+        JSON.stringify({ claude: "claude --resume {id} --c" }),
+      );
+      mockFetch.mockResolvedValue([makeSession("a", { tool: "codex" })]);
+      mockOpen.mockResolvedValue(codexOpen);
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+
+      await fireEvent.click(screen.getByTestId("resume-a"));
+      await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
+      expect(mockOpen).toHaveBeenCalledWith("codex", "a", null, "codex resume {id}", "local");
+    });
+
+    it("an override saved after the page's tool changed is stored under the row's tool", async () => {
+      routeState.query = { tool: "codex" };
+      mockFetch.mockResolvedValueOnce([makeSession("a", { tool: "codex" })]);
+      mockFetch.mockResolvedValue([]);
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+
+      await fireEvent.click(screen.getByTestId("cmd-a"));
+      await fireEvent.update(screen.getByTestId("sessions-tool") as HTMLSelectElement, "claude");
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "local"));
+      await fireEvent.update(
+        screen.getByTestId("claude-override-input") as HTMLInputElement,
+        "codex resume {id} --yolo",
+      );
+      await fireEvent.click(screen.getByTestId("claude-override-save"));
+
+      expect(JSON.parse(localStorage.getItem("sshler:sessions:resumeOverrides") ?? "null")).toEqual({
+        codex: { a: "codex resume {id} --yolo" },
+      });
+    });
+  });
+
   it("a per-session override is saved and sent on resume", async () => {
     localStorage.clear();
     mockFetch.mockResolvedValue([makeSession("a", { title: "Alpha" })]);
@@ -250,6 +396,7 @@ describe("ClaudeSessionsView", () => {
       box: "local",
       session_name: "x",
       working_directory: "/proj",
+      tool: "claude",
       window: "cl-abc123",
       already_open: false,
     });
@@ -258,17 +405,20 @@ describe("ClaudeSessionsView", () => {
     await screen.findAllByTestId("claude-session");
 
     // Open the per-row command editor, set an override, save.
+    expect(screen.getByTestId("cmd-a").dataset.type).toBe("default");
     await fireEvent.click(screen.getByTestId("cmd-a"));
     await fireEvent.update(
       screen.getByTestId("claude-override-input") as HTMLInputElement,
       "claudeee --resume {id}",
     );
     await fireEvent.click(screen.getByTestId("claude-override-save"));
+    // The row's command button now marks the override.
+    await vi.waitFor(() => expect(screen.getByTestId("cmd-a").dataset.type).toBe("warning"));
 
     // Resume now sends the override, not the global default.
     await fireEvent.click(screen.getByTestId("resume-a"));
     await vi.waitFor(() => expect(mockOpen).toHaveBeenCalled());
-    expect(mockOpen).toHaveBeenCalledWith("a", null, "claudeee --resume {id}");
+    expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claudeee --resume {id}", "local");
   });
 
   describe("persistence", () => {
@@ -453,6 +603,141 @@ describe("ClaudeSessionsView", () => {
         "Terminal",
         "Files",
       ]);
+    });
+  });
+
+  describe("the page's box", () => {
+    it("takes the box from ?box=, then the active box, then local", async () => {
+      mockFetch.mockResolvedValue([]);
+      routeState.query = { box: "gabu-server" };
+      const first = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "gabu-server"));
+      first.unmount();
+
+      routeState.query = {};
+      const { useAppStore } = await import("@/stores/app");
+      useAppStore().activeBox = "build";
+      const second = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "build"));
+      second.unmount();
+
+      useAppStore().activeBox = null;
+      mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "local"));
+    });
+
+    it("switching box while a request is pending shows only the new box's rows", async () => {
+      let resolveOld: (rows: AgentSession[]) => void = () => {};
+      mockFetch.mockImplementationOnce(
+        () => new Promise<AgentSession[]>((resolve) => (resolveOld = resolve)),
+      );
+      mockFetch.mockResolvedValueOnce([makeSession("n", { title: "New box row" })]);
+      const { useBoxesStore } = await import("@/stores/boxes");
+      useBoxesStore().setBoxes([
+        { name: "local", host: "localhost" },
+        { name: "gabu-server", host: "gabu-server" },
+      ] as never);
+      const screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "local"));
+
+      await fireEvent.update(screen.getByTestId("claude-box") as HTMLSelectElement, "gabu-server");
+      await screen.findByText("New box row");
+
+      resolveOld([makeSession("o", { title: "Old box row" })]);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(screen.queryByText("Old box row")).toBeNull();
+      expect(screen.getByText("New box row")).toBeTruthy();
+    });
+
+    it("labels a Windows repo root and subfolder by their last folder", async () => {
+      mockFetch.mockResolvedValue([
+        makeSession("w1", {
+          title: "at root",
+          cwd: "C:\\Users\\me\\repo",
+          repo_root: "C:\\Users\\me\\repo",
+        }),
+        makeSession("w2", {
+          title: "in sub",
+          cwd: "C:\\Users\\me\\repo\\sub",
+          repo_root: "C:\\Users\\me\\repo",
+        }),
+      ]);
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+      expect(screen.getAllByTestId("claude-group").map((el) => el.textContent?.trim())).toEqual(["repo"]);
+      expect(screen.getByText("sub")).toBeTruthy();
+    });
+
+    it("the picker changes ?box= and refetches", async () => {
+      mockFetch.mockResolvedValue([]);
+      const { useBoxesStore } = await import("@/stores/boxes");
+      useBoxesStore().setBoxes([
+        { name: "local", host: "localhost" },
+        { name: "gabu-server", host: "gabu-server" },
+      ] as never);
+      const screen = mountView();
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledWith(null, "claude", "local"));
+
+      const select = screen.getByTestId("claude-box") as HTMLSelectElement;
+      await fireEvent.update(select, "gabu-server");
+
+      expect(pushMock).toHaveBeenCalledWith({ query: { box: "gabu-server" } });
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenLastCalledWith(null, "claude", "gabu-server"));
+    });
+
+    it("open carries the box and the group links use it", async () => {
+      routeState.query = { box: "gabu-server" };
+      mockFetch.mockResolvedValue([makeSession("a", { repo_root: "/h/p" })]);
+      mockOpen.mockResolvedValue({
+        box: "gabu-server",
+        session_name: "p",
+        working_directory: "/h/p",
+        tool: "claude",
+        window: "cl-a1b2c3",
+        already_open: false,
+      });
+      const screen = mountView();
+      await screen.findAllByTestId("claude-session");
+
+      const hrefs = Array.from(
+        screen.container.querySelectorAll<HTMLAnchorElement>("a.claude-group__btn"),
+      ).map((a) => a.getAttribute("href"));
+      expect(hrefs).toEqual([
+        "/app/terminal?box=gabu-server&dir=%2Fh%2Fp",
+        "/app/files?box=gabu-server&path=%2Fh%2Fp",
+      ]);
+
+      await fireEvent.click(screen.getByTestId("resume-open-a"));
+      await vi.waitFor(() => expect(pushMock).toHaveBeenCalled());
+      expect(mockOpen).toHaveBeenCalledWith("claude", "a", null, "claude --resume {id}", "gabu-server");
+      expect(pushMock).toHaveBeenCalledWith({
+        name: "terminal",
+        query: { box: "gabu-server", dir: "/h/p", session: "p" },
+      });
+    });
+
+    it("shows a failure as one line, with retry only for unreachable", async () => {
+      const { ApiError } = await import("@/api/apiError");
+      mockFetch.mockRejectedValueOnce(new ApiError(502, "unreachable", "no route"));
+      const screen = mountView();
+      const line = await screen.findByTestId("claude-failure");
+      expect(line.textContent).toContain("no route");
+
+      mockFetch.mockResolvedValue([makeSession("a")]);
+      await fireEvent.click(screen.getByTestId("claude-retry"));
+      await screen.findAllByTestId("claude-session");
+      expect(screen.queryByTestId("claude-failure")).toBeNull();
+    });
+
+    it("an invalid failure has no retry button", async () => {
+      const { ApiError } = await import("@/api/apiError");
+      mockFetch.mockRejectedValueOnce(
+        new ApiError(400, "invalid", "this box has no GNU find; Claude sessions can't be read here"),
+      );
+      const screen = mountView();
+      const line = await screen.findByTestId("claude-failure");
+      expect(line.textContent).toContain("no GNU find");
+      expect(screen.queryByTestId("claude-retry")).toBeNull();
     });
   });
 });

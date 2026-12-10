@@ -188,9 +188,12 @@ class APISessionUpdate(BaseModel):
     )
 
 
-class APIClaudeSession(BaseModel):
-    """A resumable Claude Code session discovered on the local filesystem."""
+class APIAgentSession(BaseModel):
+    """A resumable session of one tool (``claude``, ``codex``, ``agy``) on one box.
+    A field the tool does not have is null (Codex and agy keep no git branch; agy
+    sends a ``size_bytes`` of 0)."""
 
+    tool: str
     id: str  # session UUID
     cwd: str
     title: str
@@ -203,20 +206,24 @@ class APIClaudeSession(BaseModel):
     repo_root: str | None = None
 
 
-class APIClaudeOpenRequest(BaseModel):
-    """Optional body for resuming a Claude session.
+class APISessionOpenRequest(BaseModel):
+    """Optional body for resuming a session.
 
-    ``command_template`` is the command typed into the new tmux session, with
-    ``{id}`` replaced by the (validated) session UUID. Defaults server-side to
-    ``claude --resume {id}`` when omitted.
+    ``command_template`` is the command typed into the new tmux window, with
+    ``{id}`` replaced by the (validated) session UUID. Defaults server-side to the
+    tool's own (``claude --resume {id}``, ``codex resume {id}``,
+    ``agy --conversation {id}``) when omitted. ``box`` is the box whose session it
+    is (and where it opens), the local box when omitted.
     """
 
     command_template: str | None = Field(default=None, max_length=500)
+    box: str = Field(default="local", min_length=1, max_length=255)
 
 
-class APIClaudeOpenResult(BaseModel):
-    """The local tmux session/window a Claude conversation was resumed into."""
+class APISessionOpenResult(BaseModel):
+    """The tmux session/window, on ``box``, a session of ``tool`` was resumed into."""
 
+    tool: str
     box: str
     session_name: str
     working_directory: str

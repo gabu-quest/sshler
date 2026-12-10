@@ -64,12 +64,12 @@ The app opens at `http://127.0.0.1:8822` and redirects to the Vue SPA at `/app/`
 - **Shareable URLs** - `?n=<base64>` for self-contained share-by-paste, or hit **Save & share** for a short `/app/diff/n/<id>` URL backed by SQLite. Saves are immutable — editing a shared notebook forks. Open the **Saved** drawer to manage server saves + local recents.
 - See [`docs/diff-notebook.md`](docs/diff-notebook.md) for the full user guide.
 
-**🤖 Claude Session Dashboard**
-- **`/app/claude` — resume Claude Code sessions** - Lists every resumable [Claude Code](https://claude.ai/code) conversation on this machine (read from `~/.claude/projects/*/*.jsonl`) and one-click resumes any of them into a browser terminal. Titles mirror Claude Code's own `/resume` picker: your `/rename` title first, then the AI-generated title, then the first prompt.
+**🤖 Sessions: Claude Code, Codex and agy**
+- **`/app/sessions` — resume Claude Code, Codex and agy sessions** - Pick a tool (Claude, Codex or agy) and a box, this machine or any SSH box with GNU find (and tac, for Claude), to list its resumable conversations and one-click resume any of them into a browser terminal there. Claude sessions are read from `~/.claude/projects/*/*.jsonl`, Codex sessions from `~/.codex/sessions/` (titled by the name Codex gave the thread, else the first prompt), agy conversations from `~/.gemini/antigravity-cli/conversation_summaries.db` (copied and read; your files are never written). Only the first 256 KB of each transcript and its newest title lines (read backwards from its end) are read, on the box itself. Titles mirror Claude Code's own `/resume` picker: your `/rename` title first, then the AI-generated title, then the first prompt.
 - **Grouped by git repo, collapsible** - Sessions are grouped by repo root (a conversation that ran in `repo/subdir` shows under `repo`, matching `/resume`), each in a collapsible section tagged with the same emoji the rest of the app uses for that directory. Sections start collapsed; a filter auto-expands matches, and Expand-all / Collapse-all buttons are one click away.
 - **Timeline with metadata** - Each repo's sessions sit on a timeline with dots colored by recency (green <1h, blue <1d, amber <1wk, grey older), plus per-session tags for the subdirectory, git branch, transcript size, and Claude Code version.
 - **Resume in place or jump** - **Resume** opens the conversation in the background — in the repo's top-level tmux session — and keeps you on the list; the ↗ button opens it *and* switches to the terminal. Re-resuming a session that's already open just focuses its tab, never restarting a running Claude.
-- **Configurable resume command** - Defaults to `claude --resume {id}`; override it globally or per-session (inject your own launcher/flags) — `{id}` is substituted with the validated session id. Saved in your browser.
+- **Configurable resume command** - Defaults to `claude --resume {id}`, `codex resume {id}` or `agy --conversation {id}`; override it per tool, globally or per-session (inject your own launcher/flags) — `{id}` is substituted with the validated session id. Saved in your browser.
 - **Shared tmux session naming** - Local sessions are named after the directory basename (the same convention the `ts` tmux-session helper uses), so if sshler is down you can attach the exact same session from a plain terminal.
 
 **📝 Markdown Preview & PDF Export**
@@ -295,7 +295,7 @@ See [`docs/architecture.md`](docs/architecture.md) (Local HTML artifacts) for th
 - **Alt+F** - Go to Files
 - **Alt+T** - Go to Terminal
 - **Alt+B** - Go to Boxes
-- **Alt+L** - Go to Claude Sessions
+- **Alt+L** - Go to Sessions (Claude, Codex and agy)
 - **?** - Show all keyboard shortcuts
 
 ## Configuration
@@ -878,12 +878,12 @@ sshler serve
 - **安全なローカル表示** - HTML は厳密なパス制約と CORS 許可なしの別ループバックオリジンから配信されます。
 - **非破壊の整理** - ゴミ箱操作と CLI の remove はカタログ情報だけを解除し、元のファイルやディレクトリは変更しません。
 
-**🤖 Claude セッションダッシュボード**
-- **`/app/claude` — Claude Code セッションの再開** - このマシン上で再開可能な [Claude Code](https://claude.ai/code) の会話（`~/.claude/projects/*/*.jsonl` から読み取り）を一覧表示し、ワンクリックでブラウザ内ターミナルに再開します。タイトルは Claude Code の `/resume` ピッカーと同じ規則です（`/rename` で付けた名前 → AI 生成タイトル → 最初のプロンプトの順）。
+**🤖 セッション：Claude Code・Codex・agy**
+- **`/app/sessions` — Claude Code・Codex・agy のセッションの再開** - ツール（Claude、Codex、agy）とボックス（このマシン、または GNU find（Claude には tac も）のある SSH ボックス）を選ぶと、再開可能な会話を一覧表示し、ワンクリックでそのボックスのブラウザ内ターミナルに再開します。Claude は `~/.claude/projects/*/*.jsonl`、Codex は `~/.codex/sessions/`（タイトルは Codex が付けたスレッド名、なければ最初のプロンプト）、agy は `~/.gemini/antigravity-cli/conversation_summaries.db`（コピーして読み取り、元のファイルには書き込みません）から読み取ります。各履歴は先頭 256 KB と最新のタイトル行（末尾から逆向きに読み取り）だけを、ボックス上で読み取ります。タイトルは Claude Code の `/resume` ピッカーと同じ規則です（`/rename` で付けた名前 → AI 生成タイトル → 最初のプロンプトの順）。
 - **Git リポジトリ単位でグループ化・折りたたみ可能** - セッションはリポジトリのルート単位でグループ化されます（`repo/subdir` で実行した会話も `/resume` と同様に `repo` の下に表示）。各グループは折りたたみ可能で、アプリの他の場所と同じディレクトリ絵文字が付きます。初期状態は折りたたみで、フィルタ入力で該当グループが自動展開され、「すべて展開／すべて折りたたむ」ボタンもあります。
 - **メタデータ付きタイムライン** - 各リポジトリのセッションはタイムライン上に並び、点の色で最終更新の新しさを示します（緑 <1時間、青 <1日、橙 <1週間、それ以降は灰色）。サブディレクトリ・git ブランチ・履歴サイズ・Claude Code バージョンのタグも表示されます。
 - **その場で再開／ターミナルへ移動** - **再開**ボタンは会話をバックグラウンドで（リポジトリのトップレベル tmux セッション内に）開き、一覧に留まります。↗ ボタンは開いた上でターミナルに切り替えます。すでに開いているセッションを再度再開してもそのタブにフォーカスするだけで、実行中の Claude を再起動しません。
-- **再開コマンドの設定** - 既定は `claude --resume {id}`。グローバルまたはセッション単位で上書きでき（独自のランチャーやフラグを注入可能）、`{id}` は検証済みのセッション ID に置換されます。設定はブラウザに保存されます。
+- **再開コマンドの設定** - 既定は `claude --resume {id}`、`codex resume {id}`、`agy --conversation {id}`。ツールごとに、グローバルまたはセッション単位で上書きでき（独自のランチャーやフラグを注入可能）、`{id}` は検証済みのセッション ID に置換されます。設定はブラウザに保存されます。
 - **tmux セッション名の共有** - ローカルセッションはディレクトリ名（`ts` tmux セッションヘルパーと同じ規則）で命名されるため、sshler が停止していても通常のターミナルから同じセッションにアタッチできます。
 
 **アクセシビリティ**

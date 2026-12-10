@@ -76,13 +76,17 @@ const router = createRouter({
       },
     },
     {
-      path: "/claude",
-      name: "claude-sessions",
-      component: () => import("@/views/ClaudeSessionsView.vue"),
+      path: "/sessions",
+      name: "sessions",
+      component: () => import("@/views/SessionsView.vue"),
       meta: {
-        title: "Claude",
-        description: "Resume Claude Code sessions in a terminal",
+        title: "Sessions",
+        description: "Resume Claude, Codex and agy sessions in a terminal",
       },
+    },
+    {
+      path: "/claude",
+      redirect: (to) => ({ path: "/sessions", query: { ...to.query, tool: "claude" } }),
     },
     {
       path: "/diff",

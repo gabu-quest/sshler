@@ -1,4 +1,6 @@
-"""``sshler stop``: it ends the server its pid file names, on POSIX and on Windows.
+"""``sshler stop``: it ends the server its pid file names, on POSIX and on Windows; and a
+second ``sshler serve`` that cannot take the port leaves the running server's pid file and
+token alone.
 
 The real-process tests start a stand-in server (a Python child that sleeps) and stop it
 through a pid file in a temp folder; they run on both systems. The Windows tests emulate
@@ -13,15 +15,18 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import psutil
 import pytest
 
-from sshler.cli import server
+from sshler.cli import runtime_token, server
 
 # A stand-in server: says it is ready once its SIGTERM handling is set, then sleeps.
 _STAND_IN = """
@@ -203,3 +208,92 @@ def test_stop_on_windows_ends_a_server_found_without_a_pid_file(
     assert server.stop() == 0
     assert windows.ended == [(4242, "terminate")]
     assert capsys.readouterr().out == "Stopping sshler (PIDs: 4242)...\nsshler stopped\n"
+
+
+def test_a_second_serve_that_cannot_take_the_port_leaves_the_running_servers_files(pid_file):
+    """The running server owns the port, its pid file and its token; the second serve exits
+    with uvicorn's start-up failure and touches neither file."""
+    with socket.socket() as running:
+        running.bind(("127.0.0.1", 0))
+        running.listen()
+        port = running.getsockname()[1]
+        pid_file.write_text("4242")
+        runtime_token._write_runtime_token("token-of-the-running-server")
+
+        with pytest.raises(SystemExit) as exit_info:
+            server.serve(port=port, open_browser=False, serve_artifacts=False, log_level="critical")
+
+    assert exit_info.value.code == 3
+    assert pid_file.read_text() == "4242"
+    assert runtime_token._read_runtime_token() == "token-of-the-running-server"
+
+
+def test_a_serve_that_takes_the_port_writes_its_pid_and_token_and_removes_the_pid_at_exit(
+    pid_file, monkeypatch
+):
+    started: list[server._ClaimingServer] = []
+
+    class Recording(server._ClaimingServer):
+        def __init__(self, *args) -> None:
+            super().__init__(*args)
+            started.append(self)
+
+    monkeypatch.setattr(server, "_ClaimingServer", Recording)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    serving = threading.Thread(
+        target=server.serve,
+        kwargs={
+            "port": port,
+            "open_browser": False,
+            "serve_artifacts": False,
+            "log_level": "critical",
+            "token": "token-of-this-server",
+        },
+        daemon=True,  # a failed assertion must not leave a server holding the test run open
+    )
+    serving.start()
+    try:
+        # The claim writes the pid file, then the token: wait for the last of the two.
+        deadline = time.monotonic() + 20
+        while (
+            runtime_token._read_runtime_token() != "token-of-this-server"
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+
+        assert pid_file.read_text() == str(os.getpid())
+        assert runtime_token._read_runtime_token() == "token-of-this-server"
+    finally:
+        if started:
+            started[0].should_exit = True
+        serving.join(20)
+    assert not serving.is_alive()
+    assert not pid_file.exists()
+
+
+def test_ctrl_c_stops_a_running_serve_quietly_and_removes_its_pid_file(pid_file):
+    """Ctrl+C ends ``serve`` with no traceback, as ``uvicorn.run`` did: uvicorn shuts the
+    server down, then raises SIGINT again for the caller."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    def press_ctrl_c_once_serving() -> None:
+        deadline = time.monotonic() + 20
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        signal.raise_signal(signal.SIGINT)
+
+    presser = threading.Thread(target=press_ctrl_c_once_serving)
+    presser.start()
+    try:
+        result = server.serve(
+            port=port, open_browser=False, serve_artifacts=False, log_level="critical"
+        )
+    finally:
+        presser.join(20)
+
+    assert result is None
+    assert not pid_file.exists()

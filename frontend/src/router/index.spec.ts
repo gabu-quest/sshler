@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('@/views/OverviewView.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/views/LoginView.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/views/TerminalView.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('@/views/SessionsView.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/views/NotFoundView.vue', () => ({ default: { template: '<div />' } }))
 
 const bootstrapMock = vi.hoisted(() => ({
@@ -153,5 +154,13 @@ describe('router guards', () => {
     bootstrapMock.throwOnUse = true
     await router.push('/terminal')
     expect(router.currentRoute.value.name).toBe('terminal')
+  })
+
+  // Mutation killed: dropping the old address's query or its tool=claude.
+  it('/claude redirects to /sessions keeping its query and naming the tool claude', async () => {
+    await resetTo('/login')
+    await router.push('/claude?box=gabu-server')
+    expect(router.currentRoute.value.path).toBe('/sessions')
+    expect(router.currentRoute.value.query).toEqual({ box: 'gabu-server', tool: 'claude' })
   })
 })

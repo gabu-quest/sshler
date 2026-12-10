@@ -28,7 +28,7 @@ vi.mock("naive-ui", () => {
 
 const ROUTE_PATHS = [
   "/", "/boxes", "/files", "/commander", "/terminal", "/multi-terminal", "/progress",
-  "/artifacts", "/claude", "/diff", "/settings",
+  "/artifacts", "/sessions", "/diff", "/settings",
 ];
 
 function makeRouter(): Router {
@@ -110,7 +110,7 @@ describe("AppHeader", () => {
       expect(hrefs(getByTestId("rail-tools-menu"), "a.rail-item")).toEqual([
         ["Commander", "/commander?box=local"],
         ["Boxes", "/boxes"],
-        ["Claude", "/claude"],
+        ["Sessions", "/sessions?box=local&tool=claude"],
         ["Diff", "/diff"],
         ["Progress", "/progress"],
         ["Artifacts", "/artifacts"],
@@ -267,7 +267,7 @@ describe("AppHeader", () => {
       expect(drawer?.getAttribute("data-placement")).toBe("left");
       expect(hrefs(drawer, "a.mobile-nav-link").map(([, href]) => href)).toEqual([
         "/", "/files", "/terminal", "/multi-terminal",
-        "/commander", "/boxes", "/claude", "/diff", "/progress", "/artifacts",
+        "/commander", "/boxes", "/sessions?tool=claude", "/diff", "/progress", "/artifacts",
         "/settings",
       ]);
     });

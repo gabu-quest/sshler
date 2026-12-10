@@ -26,8 +26,8 @@ from argon2 import PasswordHasher as RealArgon2Hasher
 from fastapi.testclient import TestClient
 
 from sshler import ssh_pool, state
+from sshler.api import agent_sessions as agent_api
 from sshler.api import artifacts as artifacts_api
-from sshler.api import claude_sessions as claude_api
 from sshler.api import pdf as pdf_api
 from sshler.api import recovery as recovery_api
 from sshler.api.dependencies import APIDependencies
@@ -242,12 +242,19 @@ def _login_disabled(world: World) -> None:
 
 
 def _session_info(world: World, cwd: str) -> None:
-    info = SimpleNamespace(cwd=cwd, repo_root=None, title="t")
-    world.monkeypatch.setattr(claude_api, "get_claude_session", lambda session_id: info)
+    _claude_finds(world, SimpleNamespace(cwd=cwd, repo_root=None, title="t"))
 
 
 def _session_unknown(world: World) -> None:
-    world.monkeypatch.setattr(claude_api, "get_claude_session", lambda session_id: None)
+    _claude_finds(world, None)
+
+
+def _claude_finds(world: World, info: SimpleNamespace | None) -> None:
+    async def find(box: object, session_id: str) -> SimpleNamespace | None:
+        return info
+
+    reader = SimpleNamespace(tool="claude", label="Claude", find=find)
+    world.monkeypatch.setitem(agent_api.READERS, "claude", reader)
 
 
 def _session_folder_gone(world: World) -> None:
@@ -595,7 +602,7 @@ ROWS: list[Row] = [
     Row(
         "claude-session-id-not-a-uuid",
         "POST",
-        "/api/v1/claude/sessions/not-a-uuid/open",
+        "/api/v1/agent-sessions/claude/not-a-uuid/open",
         400,
         "invalid",
         "Invalid Claude session id",
@@ -603,7 +610,7 @@ ROWS: list[Row] = [
     Row(
         "claude-template-without-placeholder",
         "POST",
-        f"/api/v1/claude/sessions/{SESSION_UUID}/open",
+        f"/api/v1/agent-sessions/claude/{SESSION_UUID}/open",
         400,
         "invalid",
         "Resume command template must contain {id}",
@@ -612,7 +619,7 @@ ROWS: list[Row] = [
     Row(
         "claude-template-with-a-newline",
         "POST",
-        f"/api/v1/claude/sessions/{SESSION_UUID}/open",
+        f"/api/v1/agent-sessions/claude/{SESSION_UUID}/open",
         400,
         "invalid",
         "Resume command template contains illegal characters",
@@ -621,7 +628,7 @@ ROWS: list[Row] = [
     Row(
         "claude-session-unknown",
         "POST",
-        f"/api/v1/claude/sessions/{SESSION_UUID}/open",
+        f"/api/v1/agent-sessions/claude/{SESSION_UUID}/open",
         404,
         "not_found",
         "Claude session not found",
@@ -630,7 +637,7 @@ ROWS: list[Row] = [
     Row(
         "claude-session-folder-gone",
         "POST",
-        f"/api/v1/claude/sessions/{SESSION_UUID}/open",
+        f"/api/v1/agent-sessions/claude/{SESSION_UUID}/open",
         404,
         "not_found",
         "Working directory no longer exists",

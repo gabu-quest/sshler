@@ -15,7 +15,7 @@ A terminal's row is made by ``track_session`` only: when a terminal opens
 (``webapp._track_terminal``) and, for a session tmux has on its own server that has no row
 yet (one started with ``ts`` outside sshler), by the sync route (``track_live_sessions``).
 The create route (``api/sessions.py``) records the box's ``transport`` as ``track_session``
-does. The one other maker is the Claude dashboard's open route (``api/claude_sessions.py``),
+does. The one other maker is the Sessions page's open route (``api/agent_sessions.py``),
 for the local box only; its row records no ``transport``, and ``row_transport`` reads it from
 its box, as it reads every row saved before rows recorded one.
 

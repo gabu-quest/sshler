@@ -269,6 +269,68 @@ async def test_a_client_key_the_server_does_not_know_is_refused(
         )
 
 
+@pytest.mark.asyncio
+async def test_connects_through_an_ssh_config_with_apostrophes_in_its_comments(
+    loopback: LoopbackServer, tmp_path: Path, monkeypatch
+):
+    """The only key the server accepts comes from an included file, so the login
+    succeeds only if asyncssh read both files, each with a trailing comment that
+    asyncssh before 2.24.2 refused ("No closing quotation")."""
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    included = tmp_path / "keys.conf"
+    included.write_text(f"IdentityFile {loopback.client_key.as_posix()}   # the test's key\n")
+    config = tmp_path / "config"
+    config.write_text(
+        f"Host 127.0.0.1    # the loopback's host\n"
+        f"    Include {included.as_posix()} # it's the key\n"
+    )
+
+    connection = await connect(
+        "127.0.0.1",
+        "tester",
+        port=loopback.port,
+        known_hosts=str(loopback.known_hosts),
+        ssh_config_path=str(config),
+        allow_alias=False,
+    )
+    try:
+        result = await connection.run("whoami", check=True)
+    finally:
+        connection.close()
+
+    assert result.stdout == "whoami|None|0x0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content,cause,names_the_line",
+    [
+        (b'Host 127.0.0.1\n    HostName "unclosed\n', asyncssh.ConfigParseError, True),
+        (b"Host 127.0.0.1\n    HostName 127.0.0.1 # \xff\n", UnicodeDecodeError, False),
+    ],
+    ids=["open-quote", "not-text"],
+)
+async def test_a_config_asyncssh_cannot_load_is_an_ssh_error(
+    loopback: LoopbackServer, tmp_path: Path, content, cause, names_the_line
+):
+    config = tmp_path / "config"
+    config.write_bytes(content)
+
+    with pytest.raises(SSHError) as raised:
+        await connect(
+            "127.0.0.1",
+            "tester",
+            port=loopback.port,
+            keyfile=str(loopback.client_key),
+            known_hosts=str(loopback.known_hosts),
+            ssh_config_path=str(config),
+            allow_alias=False,
+        )
+
+    assert type(raised.value.__cause__) is cause
+    assert str(raised.value).startswith(f"{config} line 2: ") is names_the_line
+
+
 # --- what this server does on an existing name (the existing-name rule rests on it) ---
 
 
