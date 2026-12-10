@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 import os
-import socket
-from asyncio.subprocess import Process
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import asyncssh
 
@@ -27,35 +26,150 @@ class SSHError(Exception):
     """
 
 
+@dataclass(frozen=True)
+class Resolved:
+    """What a box's name resolves to: the values ``ssh <name>`` would use."""
+
+    host: str
+    port: int
+    user: str
+    jump: str | None
+
+
+def connection_args(
+    host: str,
+    user: str | None = None,
+    port: int | None = None,
+    keyfile: str | None = None,
+    ssh_config_path: str | None = None,
+) -> dict[str, Any]:
+    """The arguments sshler gives asyncssh for a box, as ``ssh <host>`` with only the
+    options boxes.yaml sets: asyncssh matches ``host`` against the ssh config and owns
+    every value not passed here."""
+
+    args: dict[str, Any] = {
+        "host": host,
+        # asyncssh fails on a config file it cannot open; a machine without one has no config.
+        "config": [ssh_config_path]
+        if ssh_config_path and os.path.isfile(ssh_config_path)
+        else None,
+    }
+    if user:
+        args["username"] = user
+    if port:
+        args["port"] = port
+    if keyfile:
+        args["client_keys"] = [keyfile]
+    return args
+
+
+def _options(args: dict[str, Any]) -> asyncssh.SSHClientConnectionOptions:
+    """asyncssh's options for ``args``, built without loading a key or a known host.
+
+    Raises:
+        ValueError: asyncssh refuses the config (``ConfigParseError`` and others).
+        OSError: a config file it cannot read.
+    """
+    return asyncssh.SSHClientConnectionOptions(**{**args, "client_keys": None, "known_hosts": None})
+
+
+def _resolved(options: asyncssh.SSHClientConnectionOptions) -> Resolved:
+    tunnel = options.tunnel
+    return Resolved(
+        host=options.host,
+        port=options.port,
+        user=options.username,
+        jump=tunnel if isinstance(tunnel, str) else None,
+    )
+
+
+def _prepared(args: dict[str, Any]) -> tuple[dict[str, Any], Resolved]:
+    """``args`` ready for ``asyncssh.connect``, and what they resolve to.
+
+    An ``IdentityFile`` that does not exist is skipped, as OpenSSH skips it (asyncssh
+    raises ``FileNotFoundError``): the box connects with the listed keys that exist,
+    and with the agent and the default keys when none does. The list is asyncssh's
+    own reading of the config."""
+    options = _options(args)
+    if "client_keys" not in args:
+        listed = [str(path) for path in cast(list[str], options.config.get("IdentityFile", ()))]
+        present = [path for path in listed if Path(path).expanduser().exists()]
+        if len(present) < len(listed):
+            # ignore_encrypted is what asyncssh uses for keys it reads from the config.
+            args = {**args, "client_keys": present, "ignore_encrypted": True}
+    return args, _resolved(options)
+
+
+_RESOLVED: dict[tuple[Any, ...], Resolved | ValueError | OSError] = {}
+_RESOLVED_LIMIT = 1024
+
+
+def _config_signature(ssh_config_path: str | None) -> tuple[int, int] | None:
+    try:
+        stat = os.stat(ssh_config_path) if ssh_config_path else None
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size) if stat else None
+
+
+def resolve(
+    host: str,
+    user: str | None = None,
+    port: int | None = None,
+    ssh_config_path: str | None = None,
+) -> Resolved:
+    """What ``host`` resolves to with the arguments :func:`connect` would pass.
+
+    The one reader of a box's values for the box list, the API and the default folder.
+    asyncssh's options are built, nothing connects; a ``Match exec`` command runs then,
+    so the answer is kept until the ssh config file changes (its mtime and size).
+
+    Raises:
+        ValueError: asyncssh refuses the config.
+        OSError: a config file that cannot be read.
+    """
+    key = (host, user, port, ssh_config_path, _config_signature(ssh_config_path))
+    answer = _RESOLVED.get(key)
+    if answer is None:
+        try:
+            answer = _resolved(_options(connection_args(host, user, port, None, ssh_config_path)))
+        except (ValueError, OSError) as exc:
+            answer = exc
+        if len(_RESOLVED) >= _RESOLVED_LIMIT:
+            _RESOLVED.clear()
+        _RESOLVED[key] = answer
+    if isinstance(answer, Exception):
+        raise answer
+    return answer
+
+
 async def connect(
     host: str,
-    user: str,
-    port: int = 22,
+    user: str | None = None,
+    port: int | None = None,
     keyfile: str | None = None,
     known_hosts: str | None = None,
     ssh_config_path: str | None = None,
-    ssh_alias: str | None = None,
-    allow_alias: bool = True,
 ) -> asyncssh.SSHClientConnection:
-    """Establish an SSH connection using asyncssh.
+    """Connect to ``host`` as ``ssh <host>`` does.
 
     English:
-        Opens a connection to ``host`` with sensible defaults and optional
-        alias expansion. Errors are normalised to :class:`SSHError`.
+        asyncssh matches ``host`` against the ssh config and owns every value of the
+        connection; ``user``, ``port`` and ``keyfile`` are passed only when set, and
+        then win for that value alone. Errors are normalised to :class:`SSHError`.
 
     日本語:
-        ``host`` への SSH 接続を確立します。必要に応じてエイリアス解決を行い、
+        ``ssh <host>`` と同じように接続します。値は asyncssh が ssh 設定から決め、
+        ``user``・``port``・``keyfile`` は指定されたときだけその値を上書きします。
         失敗した場合は :class:`SSHError` として補足します。
 
     Args:
-        host: Target host to reach.
-        user: Username used for the SSH session.
-        port: SSH port exposed by the host.
-        keyfile: Optional explicit private-key path.
+        host: The ``Host`` name from the ssh config, or the stored host of a box.
+        user: The user boxes.yaml sets, else ``None``.
+        port: The port boxes.yaml sets, else ``None``.
+        keyfile: The private key boxes.yaml sets; it replaces the config's keys.
         known_hosts: Known-hosts override or ``"ignore"`` to disable checks.
         ssh_config_path: Optional SSH config location.
-        ssh_alias: Alias name to expand via ``ssh -G`` when DNS fails.
-        allow_alias: Whether alias expansion is permitted.
 
     Returns:
         asyncssh.SSHClientConnection: Live SSH connection instance.
@@ -69,59 +183,29 @@ async def connect(
     else:
         known_hosts_path = known_hosts
 
-    connect_host = host
-    connect_user = user
-    connect_port = port
-    connect_keyfile = keyfile
+    args = connection_args(host, user, port, keyfile, ssh_config_path)
+    target = host
 
-    if allow_alias and ssh_alias and not _is_resolvable(connect_host):
-        alias_data = await _expand_alias(ssh_alias)
-        resolved_host = alias_data.get("hostname")
-        if resolved_host:
-            connect_host = resolved_host
-            alias_user = alias_data.get("user")
-            if alias_user and not connect_user:
-                connect_user = alias_user
-            try:
-                connect_port = int(alias_data.get("port") or connect_port)
-            except (TypeError, ValueError):
-                pass
-            alias_keyfile = alias_data.get("identityfile")
-            if not connect_keyfile and alias_keyfile:
-                connect_keyfile = alias_keyfile
-            LOGGER.info(
-                "Resolved SSH alias %s -> host=%s port=%s user=%s",
-                ssh_alias,
-                connect_host,
-                connect_port,
-                connect_user,
-            )
-        else:
-            LOGGER.warning("Failed to resolve SSH alias %s; falling back to %s", ssh_alias, host)
-
-    connect_kwargs: dict = dict(
-        host=connect_host,
-        port=connect_port,
-        username=connect_user,
-        known_hosts=known_hosts_path,
-        # asyncssh fails on a config file it cannot open; a machine without one has no config.
-        config=[ssh_config_path] if ssh_config_path and os.path.isfile(ssh_config_path) else None,
-        login_timeout=10,  # Fail fast if host is unreachable (default is OS TCP timeout ~30s)
-        keepalive_interval=30,  # Send keepalive every 30 seconds
-        keepalive_count_max=3,  # Give up after 3 failed keepalives (90s total)
-    )
-    # Only pass client_keys when an explicit keyfile is provided.
-    # Omitting it lets asyncssh auto-discover ~/.ssh/id_* keys (like OpenSSH).
-    if connect_keyfile:
-        connect_kwargs["client_keys"] = [connect_keyfile]
+    async def open_connection() -> asyncssh.SSHClientConnection:
+        nonlocal target
+        # Built in a thread, as asyncssh builds its own: a Match exec command runs here.
+        prepared, resolved = await asyncio.to_thread(_prepared, args)
+        target = f"{resolved.host}:{resolved.port}"
+        return await asyncssh.connect(
+            **prepared,
+            known_hosts=known_hosts_path,
+            login_timeout=10,  # Fail fast if host is unreachable (default is OS TCP timeout ~30s)
+            keepalive_interval=30,  # Send keepalive every 30 seconds
+            keepalive_count_max=3,  # Give up after 3 failed keepalives (90s total)
+        )
 
     try:
         connection = await asyncio.wait_for(
-            asyncssh.connect(**connect_kwargs),
+            open_connection(),
             timeout=10,  # Hard cap: TCP + SSH handshake combined
         )
     except TimeoutError as exc:
-        raise SSHError(f"Connection to {connect_host}:{connect_port} timed out after 10s") from exc
+        raise SSHError(f"Connection to {target} timed out after 10s") from exc
     except (OSError, asyncssh.Error, ValueError) as exc:
         # asyncssh raises ValueError for a config it cannot load: ConfigParseError, a file
         # that is not text, a bad ProxyJump port. None of them is an asyncssh.Error.
@@ -316,75 +400,3 @@ async def sftp_read_file(
         ) as remote_file:
             text = await remote_file.read(max_bytes)
         return text
-
-
-async def _expand_alias(alias: str) -> dict[str, str | None]:
-    process: Process | None = None
-    try:
-        process = await asyncio.create_subprocess_exec(
-            _ssh_command(),
-            "-G",
-            alias,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except Exception:
-        return {}
-
-    stdout, _ = await process.communicate()
-    if process.returncode != 0:
-        return {}
-
-    data: dict[str, str] = {}
-    for line in stdout.decode().splitlines():
-        key, _, value = line.partition(" ")
-        if key and value:
-            data[key.strip().lower()] = value.strip()
-
-    return {
-        "hostname": data.get("hostname"),
-        "user": data.get("user"),
-        "port": data.get("port"),
-        "identityfile": data.get("identityfile"),
-    }
-
-
-def _is_resolvable(name: str) -> bool:
-    """Return whether ``name`` resolves via DNS/system hosts.
-
-    English:
-        Lightweight guard to decide if ``ssh -G`` alias expansion is needed.
-
-    日本語:
-        DNS や hosts ファイルで名前解決できるかを確認し、エイリアス解決が必要かどうかを
-        判定します。
-    """
-
-    try:
-        socket.getaddrinfo(name, None)
-        return True
-    except OSError:
-        return False
-
-
-def _ssh_command() -> str:
-    """Return the preferred ``ssh`` executable path for the current OS.
-
-    English:
-        On Windows the system OpenSSH path is used to avoid PATH hijacking;
-        otherwise ``ssh`` from the user's PATH is returned.
-
-    日本語:
-        Windows では PATH 乗っ取りを避けるためにシステムの OpenSSH を優先し、
-        それ以外ではユーザーの PATH にある ``ssh`` を利用します。
-    """
-
-    if os.name == "nt":
-        system_root = os.environ.get("SystemRoot", "C:\\Windows")
-        candidate = Path(system_root) / "System32" / "OpenSSH" / "ssh.exe"
-        if candidate.exists():
-            return str(candidate)
-    return "ssh"
-
-
-LOGGER = logging.getLogger(__name__)

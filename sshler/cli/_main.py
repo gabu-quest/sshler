@@ -88,11 +88,6 @@ def _add_serve_parser(subcommands: argparse._SubParsersAction[argparse.ArgumentP
         help="Maximum upload size in MB (default: 50)",
     )
     serve_parser.add_argument(
-        "--no-ssh-alias",
-        action="store_true",
-        help="Disable SSH config alias expansion",
-    )
-    serve_parser.add_argument(
         "--log-level",
         default="info",
         choices=["critical", "error", "warning", "info", "debug", "trace"],
@@ -239,7 +234,6 @@ def _run_server_command(parser: argparse.ArgumentParser, parsed_args: argparse.N
                 allow_origins=getattr(parsed_args, "allow_origins", []) or [],
                 basic_auth=basic_auth,
                 max_upload_mb=getattr(parsed_args, "max_upload_mb", 50),
-                allow_ssh_alias=not getattr(parsed_args, "no_ssh_alias", False),
                 log_level=getattr(parsed_args, "log_level", "info"),
                 open_browser=getattr(parsed_args, "open_browser", True),
                 token=getattr(parsed_args, "token", None),
@@ -254,7 +248,6 @@ def _run_server_command(parser: argparse.ArgumentParser, parsed_args: argparse.N
                 allow_origins=getattr(parsed_args, "allow_origins", []) or [],
                 basic_auth=basic_auth,
                 max_upload_mb=getattr(parsed_args, "max_upload_mb", 50),
-                allow_ssh_alias=not getattr(parsed_args, "no_ssh_alias", False),
                 log_level=getattr(parsed_args, "log_level", "info"),
                 open_browser=getattr(parsed_args, "open_browser", True),
                 token=getattr(parsed_args, "token", None),

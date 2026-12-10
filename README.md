@@ -35,7 +35,7 @@ The app opens at `http://127.0.0.1:8822` and redirects to the Vue SPA at `/app/`
 - **Terminal in browser**: Opens `tmux new -As <session> -c <dir>` on the remote host and bridges it via WebSocket + xterm.js
 - **File management**: Vue-based file browser with preview, edit, delete, and "Open Terminal Here"
 - **Auto-configuration**: Creates starter config on first run
-- **Alias resolution**: Falls back to `ssh -G` when DNS fails; reset overrides with one click
+- **Your ssh config, whole**: each box connects as `ssh <name>` does (`Host *`, `ProxyJump`, every key); reset overrides with one click
 - **File operations**: Preview, edit (≤256 KB), and delete files with CodeMirror editor
 
 ### Modern UI Features
@@ -300,7 +300,7 @@ See [`docs/architecture.md`](docs/architecture.md) (Local HTML artifacts) for th
 
 ## Configuration
 
-sshler reads your existing OpenSSH config (`~/.ssh/config`) and shows every concrete `Host` entry automatically. Any favourites, default directories, or custom hosts you add through the UI are stored in a companion YAML file.
+sshler reads your existing OpenSSH config (`~/.ssh/config`) and shows every concrete `Host` entry automatically. It connects to a box as `ssh <name>` does: the whole config applies, `Host *` and `Match` blocks, `ProxyJump`, every `IdentityFile` and the first value of a repeated option included (asyncssh reads it). An `IdentityFile` that does not exist is skipped, as `ssh` skips it. Any favourites, default directories, or custom hosts you add through the UI are stored in a companion YAML file.
 
 A config file is created on first run:
 
@@ -312,8 +312,7 @@ Example:
 ```yaml
 boxes:
   - name: my-server
-    host: server.example.com      # literal IP/FQDN
-    ssh_alias: my-server          # optional: resolves via `ssh -G my-server`
+    host: server.example.com      # optional: the name connected to, as `ssh server.example.com`
     user: alice
     port: 22
     keyfile: ~/.ssh/id_ed25519
@@ -324,8 +323,8 @@ boxes:
     default_dir: /home/alice
 ```
 
-> Tip: Set `default_dir` if your home path isn't `/home/<user>`.
-> If you rely on an OpenSSH alias, add `ssh_alias:` and sshler will run `ssh -G` to expand it when DNS fails.
+> `user`, `port` and `keyfile` are optional: each one set replaces that value alone, and the ssh config still gives the rest (`keyfile` replaces the config's whole key list). A box with no `host` connects to its name.
+> Tip: Set `default_dir` if your home path isn't `/home/<user>` (the user the box resolves to).
 
 ### Resetting overrides
 
@@ -373,7 +372,6 @@ sshler serve \
   --max-upload-mb 50 \
   --allow-origin http://workstation:8822 \
   --auth myuser:mypassword \
-  --no-ssh-alias \
   --log-level info
 ```
 
@@ -382,7 +380,6 @@ sshler serve \
 - `--allow-origin` can be repeated to expand CORS; combine it with `--auth` if you expose the UI beyond localhost.
 - `--auth user:pass` sets a password: the page shows its sign-in form, and scripts may send a Basic header (recommended if binding to `0.0.0.0`).
 - `--max-upload-mb` sets the upload size limit (default: 50 MB).
-- `--no-ssh-alias` disables the `ssh -G` fallback when DNS fails.
 - `--token` lets you supply your own `X-SSHLER-TOKEN` (otherwise a secure random value is generated).
 - `--log-level` feeds directly into uvicorn (options: `critical`, `error`, `warning`, `info`, `debug`, `trace`).
 
@@ -796,7 +793,7 @@ sshler serve
 - **ブラウザ内ターミナル**: リモートホストで `tmux new -As <session> -c <dir>` を開き、WebSocket + xterm.js 経由で接続
 - **ファイル管理**: プレビュー、編集、削除、「ここでターミナルを開く」機能を備えた Vue ベースのファイルブラウザ
 - **自動設定**: 初回起動時にスターター設定を作成
-- **エイリアス解決**: DNS 失敗時は `ssh -G` にフォールバック。ワンクリックで上書きをリセット
+- **ssh 設定をそのまま**: 各ホストに `ssh <名前>` と同じように接続（`Host *`、`ProxyJump`、すべての鍵）。ワンクリックで上書きをリセット
 - **ファイル操作**: CodeMirror エディタでファイルのプレビュー、編集（256 KB 以下）、削除が可能
 
 ### モダン UI 機能
@@ -1025,7 +1022,7 @@ sshler artifact remove <id>
 
 ## 設定
 
-sshler は既存の OpenSSH 設定（`~/.ssh/config`）を読み取り、すべての具体的な `Host` エントリを自動的に表示します。UI を通じて追加したお気に入り、デフォルトディレクトリ、カスタムホストは、付属の YAML ファイルに保存されます。
+sshler は既存の OpenSSH 設定（`~/.ssh/config`）を読み取り、すべての具体的な `Host` エントリを自動的に表示します。接続は `ssh <名前>` と同じで、`Host *` や `Match` ブロック、`ProxyJump`、すべての `IdentityFile`、繰り返された項目の最初の値を含め、設定全体が適用されます（asyncssh が読み取ります）。存在しない `IdentityFile` は `ssh` と同様に飛ばされます。UI を通じて追加したお気に入り、デフォルトディレクトリ、カスタムホストは、付属の YAML ファイルに保存されます。
 
 設定ファイルは初回実行時に作成されます：
 
@@ -1037,8 +1034,7 @@ sshler は既存の OpenSSH 設定（`~/.ssh/config`）を読み取り、すべ�
 ```yaml
 boxes:
   - name: my-server
-    host: server.example.com      # IP または FQDN
-    ssh_alias: my-server          # オプション: `ssh -G my-server` で解決
+    host: server.example.com      # オプション: 接続先の名前（`ssh server.example.com` と同じ）
     user: alice
     port: 22
     keyfile: ~/.ssh/id_ed25519
@@ -1049,7 +1045,8 @@ boxes:
     default_dir: /home/alice
 ```
 
-> ヒント: ホームパスが `/home/<user>` でない場合は `default_dir` を設定してください。OpenSSH エイリアスを使用する場合は `ssh_alias:` を追加すると、DNS 失敗時に `ssh -G` で解決します。
+> `user`・`port`・`keyfile` は省略可能です。指定した値だけが置き換わり、それ以外は ssh 設定の値が使われます（`keyfile` は設定の鍵の一覧全体を置き換えます）。`host` のないホストは名前で接続します。
+> ヒント: ホームパスが `/home/<user>`（そのホストで解決されたユーザー）でない場合は `default_dir` を設定してください。
 
 ### 上書き設定のリセット
 
@@ -1097,7 +1094,6 @@ sshler serve \
   --max-upload-mb 50 \
   --allow-origin http://workstation:8822 \
   --auth myuser:mypassword \
-  --no-ssh-alias \
   --log-level info
 ```
 
@@ -1106,7 +1102,6 @@ sshler serve \
 - `--allow-origin`: CORS を拡張するために繰り返し使用可能。ローカルホスト以外に UI を公開する場合は `--auth` と組み合わせてください。
 - `--auth user:pass`: パスワードを設定。ページはサインインフォームを表示し、スクリプトは Basic ヘッダーを送れます（`0.0.0.0` にバインドする場合は推奨）。
 - `--max-upload-mb`: アップロードサイズ制限を設定（デフォルト: 50 MB）。
-- `--no-ssh-alias`: DNS 失敗時の `ssh -G` フォールバックを無効化。
 - `--token`: 独自の `X-SSHLER-TOKEN` を指定（指定しない場合は安全なランダム値が生成されます）。
 - `--log-level`: uvicorn に直接渡されます（オプション: `critical`、`error`、`warning`、`info`、`debug`、`trace`）。
 

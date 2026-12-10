@@ -95,6 +95,25 @@ batch recreate of lost sessions answer it, and the batch recreate shares the sin
 failures through `recovery._recreate`. A route outside these that raises a plain
 `HTTPException` gets its reason from its status.
 
+## A box's values: asyncssh owns them
+
+A box connects as `ssh <name>` does. `ssh.connect` gives asyncssh the name to match (the
+`Host` name, or the box's stored `host`) and passes a user, port or key only when
+`boxes.yaml` sets one (`ssh.connection_args`); asyncssh's config loader owns every other
+value: `Host *` and `Match` blocks, `ProxyJump`, every `IdentityFile`, the first value of a
+repeated option. An `IdentityFile` that does not exist is dropped from asyncssh's own list
+before the connect, as OpenSSH skips it (`ssh._prepared`).
+
+Three readers and no more: asyncssh (the values of a connection), `ssh_config.load_host_names`
+(the names of the box list; it follows `Include` and reads no value), and `ssh.resolve`, the
+one answer to "what does this name resolve to" (host, port, user, jump host) for the box
+list, the API and the default folder `/home/<user>`. `resolve` builds
+`asyncssh.SSHClientConnectionOptions` with the arguments `connect` would pass and connects
+nothing; it keeps its answer until the ssh config file's mtime or size changes, because a
+`Match exec` command runs at every build. A box asyncssh cannot resolve keeps its place in
+the list with `error` set (`Box.error`, `APIBox.error`). The box list's cache key holds the
+mtime of the ssh config as well as of `boxes.yaml` (`api/dependencies.py`).
+
 ## Signing in
 
 With a password set (`--auth`, or `SSHLER_USERNAME` with `SSHLER_PASSWORD_HASH` or

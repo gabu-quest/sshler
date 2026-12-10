@@ -250,7 +250,6 @@ class ServerSettings:
     allow_origins: list[str] = field(default_factory=list)
     csrf_token: str | None = field(default_factory=lambda: secrets.token_urlsafe(32))
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
-    allow_ssh_alias: bool = True
     basic_auth: tuple[str, str] | None = None
     basic_auth_header: str | None = field(init=False, default=None)
     auth_manager: AuthManager | None = field(init=False, default=None)
@@ -1486,8 +1485,13 @@ async def _open_remote_terminal(
     for any other cause, or past its limit) opens tmux as before. A terminal that cannot
     be started raises ``TerminalOpenError``, as on a local box. Every way out of the
     open other than a terminal that opened closes the connection."""
+    resolved = box.resolved
     logger.info(
-        f"[Connection] Connecting to SSH: host={box.connect_host}, user={box.user}, port={box.port}"
+        "[Connection] Connecting to SSH: box=%s, host=%s, user=%s, port=%s",
+        box.name,
+        resolved.host if resolved else box.connect_host,
+        resolved.user if resolved else box.user,
+        resolved.port if resolved else box.port,
     )
     try:
         connection = await connect(
@@ -1497,7 +1501,6 @@ async def _open_remote_terminal(
             box.keyfile,
             box.known_hosts,
             config.ssh_config_path,
-            box.ssh_alias,
         )
     except Exception as exc:  # pragma: no cover - network errors are environment specific
         logger.error(f"[Connection] SSH connection failed: {exc}", exc_info=True)
@@ -1568,7 +1571,7 @@ async def _remote_directory_or_default(
         except Exception as exc:
             logger.debug(f"Failed to check if remote directory exists (using it): {exc}")
             return directory
-    default = box.default_dir or f"/home/{box.user}"
+    default = box.default_dir or (f"/home/{box.user}" if box.user else "~")
     return await _resolved_remote_directory(connection, box, default) or "/"
 
 
