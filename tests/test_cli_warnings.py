@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def _run(program: str, config_dir: Path) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "SSHLER_CONFIG_DIR": str(config_dir)}
@@ -29,10 +31,19 @@ def test_status_prints_no_dsa_warning(tmp_path: Path) -> None:
     assert (result.stdout, result.stderr) == ("sshler is not running\n", "")
 
 
-def test_another_warning_from_asyncssh_crypto_still_shows(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("message", "module"),
+    [
+        pytest.param("some other warning", "asyncssh.crypto.misc", id="other-message"),
+        pytest.param("DSA is deprecated", "someone.else", id="other-module"),
+    ],
+)
+def test_a_warning_the_filter_does_not_name_still_shows(
+    message: str, module: str, tmp_path: Path
+) -> None:
     result = _run(
-        "import warnings, sshler; warnings.warn_explicit("
-        "'some other warning', UserWarning, 'misc.py', 1, module='asyncssh.crypto.misc')",
+        f"import warnings, sshler; warnings.warn_explicit("
+        f"{message!r}, UserWarning, '<test>', 1, module={module!r})",
         tmp_path,
     )
-    assert result.stderr == "misc.py:1: UserWarning: some other warning\n"
+    assert result.stderr == f"<test>:1: UserWarning: {message}\n"
