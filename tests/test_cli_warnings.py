@@ -1,0 +1,38 @@
+"""Server commands start without asyncssh's DSA deprecation warnings; other warnings still show."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _run(program: str, config_dir: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "SSHLER_CONFIG_DIR": str(config_dir)}
+    env.pop("PYTHONWARNINGS", None)
+    return subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        check=False,
+    )
+
+
+def test_status_prints_no_dsa_warning(tmp_path: Path) -> None:
+    result = _run(
+        "import sys; sys.argv = ['sshler', 'status']; from sshler.cli import main; main()",
+        tmp_path,
+    )
+    assert (result.stdout, result.stderr) == ("sshler is not running\n", "")
+
+
+def test_another_warning_from_asyncssh_crypto_still_shows(tmp_path: Path) -> None:
+    result = _run(
+        "import warnings, sshler; warnings.warn_explicit("
+        "'some other warning', UserWarning, 'misc.py', 1, module='asyncssh.crypto.misc')",
+        tmp_path,
+    )
+    assert result.stderr == "misc.py:1: UserWarning: some other warning\n"
