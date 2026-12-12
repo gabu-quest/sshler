@@ -108,6 +108,7 @@ onMounted(async () => {
             <span>{{ getEmojiForBox(box.name) }} {{ box.name }}</span>
           </div>
           <p class="text-muted small">{{ box.host }} • {{ box.transport }}</p>
+          <p v-if="box.error" class="box-error small" data-testid="box-error">{{ box.error }}</p>
           <NSpace size="small" style="margin-bottom: 8px;">
             <NButton size="tiny" type="primary" @click="() => $router.push(`/files?box=${encodeURIComponent(box.name)}`)">
               <NIcon size="14"><PhFolderSimple weight="duotone" /></NIcon>
@@ -142,6 +143,10 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.box-error {
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
 .page {
   display: flex;
   flex-direction: column;

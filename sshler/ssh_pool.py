@@ -17,13 +17,15 @@ from typing import TYPE_CHECKING
 
 import asyncssh
 
+from .ssh import HostKeyRefusedError
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .config import Box
 
 # Upper bound on one connect. ``ssh.connect`` caps the handshake at 10 s; this
-# also covers the ``ssh -G`` alias expansion before it. Kept below the 15 s
+# also covers the reading of the ssh config before it. Kept below the 15 s
 # probe timeout (``api.dependencies.PROBE_TIMEOUT_SECONDS``) so a hung box is
 # put in the failure cache by the pool before a probe gives up on it.
 CONNECT_TIMEOUT_SECONDS = 12.0
@@ -350,14 +352,17 @@ class SSHConnectionPool:
             try:
                 async with deadline:
                     connection = await connect_func()
-            except Exception:
+            except Exception as exc:
                 # A failure with settings an invalidate has since replaced,
                 # or one another caller's success contradicts, says nothing
                 # about the box as it is now. (A cancel is not an Exception
-                # and never marks the box.)
-                if generation == self._generations.get(
-                    box_name, 0
-                ) and successes == self._successes.get(box_name, 0):
+                # and never marks the box.) A refused host key is an answer,
+                # not an unreachable box: the next caller gets its words again.
+                if (
+                    not isinstance(exc, HostKeyRefusedError)
+                    and generation == self._generations.get(box_name, 0)
+                    and successes == self._successes.get(box_name, 0)
+                ):
                     self._fail_cache[box_name] = self._clock()
                 if deadline.expired():
                     raise ConnectionError(

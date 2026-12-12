@@ -28,14 +28,15 @@ those blocks are dropped and a message with no other text is not the prompt.
   and per box for the index ``(mtime, size)``. Every value reaches the box's shell as
   a quoted word given to a fixed script.
 
-A rollout whose ``session_meta`` ``source`` is an object holding a ``subagent`` key
-is a thread Codex started for itself (a spawned sub-thread, a guardian review), not
-the user's, so it is not listed; any other ``source`` (``cli``, ``exec``, ``vscode``,
-none) or no ``session_meta`` is the user's. An empty rollout is not listed (it holds
+Only the user's interactive sessions are listed. A rollout whose ``session_meta``
+``source`` is an object holding a ``subagent`` key is a thread Codex started for
+itself (a spawned sub-thread, a guardian review), and one whose ``source`` is
+``exec`` is a ``codex exec`` run; neither is listed. Any other ``source`` (``cli``,
+``vscode``, none) or no ``session_meta`` is listed. An empty rollout is not listed (it holds
 no session to resume). ``since_days`` is applied to the listing before anything is
 read; ``limit`` counts listed sessions, so rollouts are taken newest-first in batches
 until ``limit`` user sessions are found or the listing ends. A remote box first sends
-only the first line of each rollout not cached (the sub-thread rule needs no more),
+only the first line of each rollout not cached (the listing rule needs no more),
 then the head of the user's threads among them.
 """
 
@@ -92,12 +93,12 @@ class _Head:
     cwd: str
     version: str | None
     first_prompt: str | None
-    subagent: bool = False
+    hidden: bool = False
 
 
 # (box, path) -> (mtime, size, head)
 _HEAD_CACHE: dict[tuple[str, str], tuple[float, int, _Head]] = {}
-# (box, path) -> (mtime, size, is a sub-thread), from a remote rollout's first line
+# (box, path) -> (mtime, size, not listed), from a remote rollout's first line
 _KIND_CACHE: dict[tuple[str, str], tuple[float, int, bool]] = {}
 # box -> (mtime, size, id -> thread name)
 _INDEX_CACHE: dict[str, tuple[float, int, dict[str, str]]] = {}
@@ -159,19 +160,20 @@ def _prompt_of(obj: dict) -> str | None:
     return None
 
 
-def _is_subthread(first: dict | None) -> bool:
-    """True iff *first*, a rollout's first record, is the ``session_meta`` of a
-    thread Codex started for itself: its ``source`` is an object with ``subagent``."""
+def _not_listed(first: dict | None) -> bool:
+    """True iff *first*, a rollout's first record, is the ``session_meta`` of a thread
+    that is not the user's interactive session: its ``source`` is an object with
+    ``subagent`` (Codex started it for itself) or ``exec`` (a ``codex exec`` run)."""
     if first is None or first.get("type") != "session_meta":
         return False
     meta = first.get("payload")
     source = meta.get("source") if isinstance(meta, dict) else None
-    return isinstance(source, dict) and "subagent" in source
+    return source == "exec" or (isinstance(source, dict) and "subagent" in source)
 
 
-def first_line_subthread(line: bytes) -> bool:
-    """The sub-thread rule on a rollout's first line (with or without its newline)."""
-    return _is_subthread(_loads(line.split(b"\n", 1)[0]))
+def first_line_not_listed(line: bytes) -> bool:
+    """The listing rule on a rollout's first line (with or without its newline)."""
+    return _not_listed(_loads(line.split(b"\n", 1)[0]))
 
 
 def parse_head(head: bytes, file_name: str) -> _Head | None:
@@ -183,7 +185,7 @@ def parse_head(head: bytes, file_name: str) -> _Head | None:
     cwd = ""
     version: str | None = None
     first = _loads(lines[0]) if lines else None
-    subagent = _is_subthread(first)
+    hidden = _not_listed(first)
     if first is not None and first.get("type") == "session_meta":
         meta = first.get("payload")
         if isinstance(meta, dict):
@@ -205,7 +207,7 @@ def parse_head(head: bytes, file_name: str) -> _Head | None:
             prompt = _prompt_of(obj)
             if prompt:
                 break
-    return _Head(id=session_id, cwd=cwd, version=version, first_prompt=prompt, subagent=subagent)
+    return _Head(id=session_id, cwd=cwd, version=version, first_prompt=prompt, hidden=hidden)
 
 
 def parse_index(data: bytes) -> dict[str, str]:
@@ -318,7 +320,7 @@ def _local_sessions(pattern: str, limit: int, since_days: float | None) -> list[
         if len(infos) >= limit:
             break
         head = _local_head(path, stat)
-        if head is None or head.subagent:
+        if head is None or head.hidden:
             continue
         infos.append(
             _info(
@@ -526,10 +528,10 @@ def _remote_cached(box: str, item: _Listed) -> _Head | None:
 
 
 def _remote_kind(box: str, item: _Listed) -> bool | None:
-    """Whether a remote rollout is a sub-thread, when known for its mtime and size."""
+    """Whether a remote rollout is not listed, when known for its mtime and size."""
     head = _remote_cached(box, item)
     if head is not None:
-        return head.subagent
+        return head.hidden
     cached = _KIND_CACHE.get((box, item.path))
     if cached is None or cached[:2] != (item.mtime, item.size):
         return None
@@ -537,7 +539,7 @@ def _remote_kind(box: str, item: _Listed) -> bool | None:
 
 
 async def _read_kinds(runner: CommandRunner, box: str, files: Sequence[_Listed]) -> None:
-    """Read the first line of *files* and cache whether each is a sub-thread."""
+    """Read the first line of *files* and cache whether each is not listed."""
     for start in range(0, len(files), READ_BATCH):
         batch = files[start : start + READ_BATCH]
         frame = mark()
@@ -552,7 +554,7 @@ async def _read_kinds(runner: CommandRunner, box: str, files: Sequence[_Listed])
             raise BoxReadError(f"could not read the Codex sessions on {box}") from exc
         for item, line in zip(batch, lines, strict=True):
             if line:
-                kind = first_line_subthread(line)
+                kind = first_line_not_listed(line)
                 _KIND_CACHE[(box, item.path)] = (item.mtime, item.size, kind)
 
 
@@ -593,7 +595,7 @@ async def _remote_sessions(
     at = 0
     while at < len(files) and len(present) < limit:
         # The first batch is just what the limit still needs (all of it, when every
-        # rollout is the user's); later ones are full, as sub-threads came between.
+        # rollout is the user's); later ones are full, as unlisted rollouts came between.
         # First lines are read for the whole batch; heads only for the user threads
         # the limit still needs, in order, so a thread not shown sends no head and a
         # thread with no head gives its place to the next of the batch, as on the local box.

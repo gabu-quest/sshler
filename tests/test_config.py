@@ -5,6 +5,7 @@ import yaml
 
 from sshler import state
 from sshler.config import Box, StoredBox, load_config
+from sshler.ssh import Resolved
 
 
 def test_merge_includes_ssh_config_hosts(monkeypatch, tmp_path):
@@ -51,20 +52,20 @@ Host merged-box
     merged = names["merged-box"]
     assert isinstance(merged, Box)
     assert merged.display_host == "merged-box"
-    assert merged.connect_host == "merged.example"
-    assert merged.user == "deploy"
-    assert merged.port == 2201
+    # sshler connects to the alias, as `ssh merged-box`; asyncssh resolves the rest.
+    assert merged.connect_host == "merged-box"
+    assert (merged.user, merged.port, merged.keyfile) == (None, None, None)
+    assert merged.resolved == Resolved(host="merged.example", port=2201, user="deploy", jump=None)
+    assert merged.default_dir == "/home/deploy"
     assert merged.source == "ssh_config"
-    assert merged.ssh_alias == "merged-box"
-    assert merged.resolved_host == "merged.example"
     custom = names["custom-only"]
     assert custom.display_host == "10.0.0.5"
     assert custom.connect_host == "10.0.0.5"
+    assert (custom.user, custom.port) == ("ubuntu", None)
+    assert custom.resolved == Resolved(host="10.0.0.5", port=22, user="ubuntu", jump=None)
     assert custom.source == "custom"
     assert custom.favorites == ["/var/www"]
     assert state.list_favorites("custom-only") == ["/var/www"]
-    assert custom.ssh_alias == "custom-only"
-    assert custom.resolved_host is None
 
     local = names["local"]
     assert isinstance(local, Box)
@@ -198,8 +199,8 @@ def test_save_config_two_saves_keep_last(monkeypatch, tmp_path):
 
 
 def test_missing_default_ssh_config_path_is_returned_as_is(monkeypatch, tmp_path):
-    from sshler.config import _resolve_ssh_config_path
+    from sshler.config import resolve_ssh_config_path
 
     monkeypatch.delenv("SSHLER_SSH_CONFIG", raising=False)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    assert _resolve_ssh_config_path() == tmp_path / ".ssh" / "config"
+    assert resolve_ssh_config_path() == tmp_path / ".ssh" / "config"

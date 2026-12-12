@@ -4,14 +4,22 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 
 from ..access import token_matches
-from ..config import AppConfig, Box, find_box, get_config_path, load_config
+from ..config import (
+    AppConfig,
+    Box,
+    find_box,
+    get_config_path,
+    load_config,
+    resolve_ssh_config_path,
+)
 from ..config_cache import get_cache
-from ..ssh import SSHError, connect
+from ..ssh import HostKeyRefusedError, SSHError, connect
 from .failure import REASON_NOT_FOUND, REASON_TOKEN, Failure
 
 if TYPE_CHECKING:  # pragma: no cover - type checking only
@@ -28,6 +36,13 @@ _CONNECT_FAIL_COOLDOWN = 60  # seconds
 # connection to the pool afterwards is not counted. Read at call time so
 # tests can shorten it.
 PROBE_TIMEOUT_SECONDS = 15.0
+
+
+def _mtime(path: Path | None) -> int | None:
+    try:
+        return path.stat().st_mtime_ns if path else None
+    except OSError:
+        return None
 
 
 class ProbeTimeoutError(SSHError):
@@ -72,10 +87,13 @@ class APIDependencies:
         config_cache = get_cache(ttl=60)
         config_path = get_config_path()
         ssh_config_env = os.getenv("SSHLER_SSH_CONFIG")
+        # The box list holds what each box resolves to: an edit of the ssh config
+        # reloads it, as an edit of boxes.yaml does.
         signature = (
             str(config_path),
-            config_path.stat().st_mtime if config_path.exists() else None,
+            _mtime(config_path),
             ssh_config_env,
+            _mtime(resolve_ssh_config_path(ssh_config_env)),
             os.getenv("SSHLER_CONFIG_DIR"),
         )
 
@@ -105,9 +123,11 @@ class APIDependencies:
                 keyfile=box.keyfile,
                 known_hosts=box.known_hosts,
                 ssh_config_path=application_config.ssh_config_path,
-                ssh_alias=box.ssh_alias,
-                allow_alias=self.settings.allow_ssh_alias,
             )
+        except HostKeyRefusedError:
+            # A refusal is an answer, not an unreachable box: the next try must say
+            # the same words, not "unreachable (retry in 59s)".
+            raise
         except (SSHError, OSError):
             _CONNECT_FAIL_CACHE[box.name] = time.time()
             raise

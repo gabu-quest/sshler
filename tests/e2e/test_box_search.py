@@ -64,7 +64,7 @@ def run_search_server(
         "from sshler.cli.server import serve; "
         f"serve(host='127.0.0.1', port={port}, reload=False, "
         "allow_origins=[], basic_auth=None, max_upload_mb=50, "
-        f"allow_ssh_alias=True, log_level='warning', open_browser=False, token='{token}')"
+        f"log_level='warning', open_browser=False, token='{token}')"
     )
     process = subprocess.Popen(
         [sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, env=env

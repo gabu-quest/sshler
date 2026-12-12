@@ -102,7 +102,6 @@ async def _connect(loopback: LoopbackServer) -> asyncssh.SSHClientConnection:
         port=loopback.port,
         keyfile=str(loopback.client_key),
         known_hosts=str(loopback.known_hosts),
-        allow_alias=False,
     )
 
 
@@ -246,7 +245,6 @@ async def test_a_host_key_that_is_not_the_known_one_is_refused(loopback: Loopbac
             port=loopback.port,
             keyfile=str(loopback.client_key),
             known_hosts=str(loopback.wrong_known_hosts),
-            allow_alias=False,
         )
 
 
@@ -265,7 +263,6 @@ async def test_a_client_key_the_server_does_not_know_is_refused(
             port=loopback.port,
             keyfile=str(stranger),
             known_hosts=str(loopback.known_hosts),
-            allow_alias=False,
         )
 
 
@@ -291,7 +288,6 @@ async def test_connects_through_an_ssh_config_with_apostrophes_in_its_comments(
         port=loopback.port,
         known_hosts=str(loopback.known_hosts),
         ssh_config_path=str(config),
-        allow_alias=False,
     )
     try:
         result = await connection.run("whoami", check=True)
@@ -324,7 +320,6 @@ async def test_a_config_asyncssh_cannot_load_is_an_ssh_error(
             keyfile=str(loopback.client_key),
             known_hosts=str(loopback.known_hosts),
             ssh_config_path=str(config),
-            allow_alias=False,
         )
 
     assert type(raised.value.__cause__) is cause

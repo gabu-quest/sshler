@@ -74,78 +74,6 @@ async def test_sftp_list_directory_skips_entries_on_stat_failure():
 
 
 @pytest.mark.asyncio
-async def test_connect_uses_alias_when_dns_fails(monkeypatch):
-    calls = {}
-
-    async def fake_asyncssh_connect(**kwargs):
-        calls.update(kwargs)
-        return "connection"
-
-    async def fake_expand(alias: str):
-        return {
-            "hostname": "1.2.3.4",
-            "user": "alias-user",
-            "port": "2200",
-            "identityfile": "/keys/alias",
-        }
-
-    monkeypatch.setattr(ssh_module.asyncssh, "connect", fake_asyncssh_connect)
-    monkeypatch.setattr(ssh_module, "_expand_alias", fake_expand)
-    monkeypatch.setattr(ssh_module, "_is_resolvable", lambda name: False)
-
-    result = await connect(
-        host="test-server",
-        user="alice",
-        port=22,
-        keyfile=None,
-        known_hosts=None,
-        ssh_config_path=None,
-        ssh_alias="test-server",
-    )
-
-    assert result == "connection"
-    assert calls["host"] == "1.2.3.4"
-    assert calls["username"] == "alice"
-    assert calls["port"] == 2200
-    assert calls["client_keys"] == ["/keys/alias"]
-
-
-@pytest.mark.asyncio
-async def test_connect_skips_alias_when_disabled(monkeypatch):
-    calls = {}
-
-    async def fake_asyncssh_connect(**kwargs):
-        calls.update(kwargs)
-        return "connection"
-
-    expand_called = False
-
-    async def fake_expand(alias: str):
-        nonlocal expand_called
-        expand_called = True
-        return {"hostname": "1.2.3.4"}
-
-    monkeypatch.setattr(ssh_module.asyncssh, "connect", fake_asyncssh_connect)
-    monkeypatch.setattr(ssh_module, "_expand_alias", fake_expand)
-    monkeypatch.setattr(ssh_module, "_is_resolvable", lambda name: False)
-
-    result = await connect(
-        host="test-server",
-        user="alice",
-        port=22,
-        keyfile=None,
-        known_hosts=None,
-        ssh_config_path=None,
-        ssh_alias="test-server",
-        allow_alias=False,
-    )
-
-    assert result == "connection"
-    assert expand_called is False
-    assert calls["host"] == "test-server"
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("exists", [False, True], ids=["no-config-file", "config-file"])
 async def test_connect_gives_asyncssh_only_a_config_file_that_exists(monkeypatch, tmp_path, exists):
     """A machine without `~/.ssh/config` connects with no config; asyncssh raises
@@ -168,7 +96,6 @@ async def test_connect_gives_asyncssh_only_a_config_file_that_exists(monkeypatch
         keyfile=None,
         known_hosts=None,
         ssh_config_path=str(config_path),
-        allow_alias=False,
     )
 
     assert result == "connection"
