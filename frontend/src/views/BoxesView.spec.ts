@@ -25,7 +25,7 @@ vi.mock("@/api/http", () => ({
   boxStatus: vi.fn(),
 }));
 
-import { boxStatus } from "@/api/http";
+import { boxStatus, fetchBoxes } from "@/api/http";
 
 vi.mock("naive-ui", () => {
   const stub = (template: string, props: string[] = [], emits: string[] = []) => ({ props, emits, template });
@@ -52,6 +52,29 @@ async function clickStatus() {
   await waitFor(() => expect(vi.mocked(boxStatus)).toHaveBeenCalledTimes(1));
   await new Promise((r) => setTimeout(r, 0));
 }
+
+describe("BoxesView: a box whose ssh config cannot be resolved", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.clearAllMocks();
+  });
+
+  it("shows the reason on that box's card, and none on a box that resolved", async () => {
+    const reason = "/home/me/.ssh/config line 4: Invalid port: x";
+    vi.mocked(fetchBoxes).mockResolvedValueOnce([
+      { name: "bad-box", host: "bad-box", user: "", port: 0, transport: "ssh", favorites: [], pinned: false, error: reason },
+      { name: "build-box", host: "10.0.0.5", user: "me", port: 22, transport: "ssh", favorites: [], pinned: false, error: null },
+    ]);
+    const utils = render(BoxesView, { global: { mocks: { $router: { push: vi.fn() } } } });
+    const shown = await waitFor(() => {
+      const found = utils.container.querySelectorAll("[data-testid='box-error']");
+      expect(found).toHaveLength(1);
+      return found[0];
+    });
+    expect(shown.textContent?.trim()).toBe(reason);
+    expect(shown.closest(".box-grid__item")?.textContent).toContain("bad-box");
+  });
+});
 
 describe("BoxesView: the status button", () => {
   beforeEach(() => {

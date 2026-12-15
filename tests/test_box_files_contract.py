@@ -245,7 +245,6 @@ async def _open_remote(tmp_path: Path) -> AsyncIterator[Kind]:
             port=port,
             keyfile=str(keys / "id_client"),
             known_hosts=str(keys / "known_hosts"),
-            allow_alias=False,
         )
 
     pool = SSHConnectionPool()

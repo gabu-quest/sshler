@@ -689,7 +689,7 @@ def test_remote_box_without_gnu_find_is_invalid(remote, tool):
 
 
 # --------------------------------------------------------------------------- #
-# Codex sub-threads are not sessions
+# Codex sub-threads and codex exec runs are not listed
 # --------------------------------------------------------------------------- #
 
 CX_SUB = [f"0aaaaaaa-0000-7000-8000-{n:012x}" for n in range(1, 6)]
@@ -780,7 +780,7 @@ def _source_corpus(home: Path, work: Path) -> None:
       ``thread_source: "guardian_review"`` (not listed);
     * cli (+900): ``source: "cli"``, no ``thread_source`` (listed);
     * spawn (+800): ``source: {"subagent": {"thread_spawn": ...}}`` (not listed);
-    * exec (+700): ``source: "exec"``, ``thread_source: "user"`` (listed);
+    * exec (+700): ``source: "exec"``, ``thread_source: "user"``, a ``codex exec`` run (not listed);
     * none (+500): ``source: null`` (listed).
     """
     path = home / "sessions" / "2026" / "12" / "06" / f"rollout-x-{CX_SHAPES['empty']}.jsonl"
@@ -802,13 +802,13 @@ def _source_corpus(home: Path, work: Path) -> None:
 
 _SHAPE_CASES = [
     (1, ["cli"]),
-    (2, ["cli", "exec"]),
-    (10, ["cli", "exec", "none"]),
+    (2, ["cli", "none"]),
+    (10, ["cli", "none"]),
 ]
 
 
 @pytest.mark.parametrize(("limit", "expected"), _SHAPE_CASES)
-def test_codex_lists_a_thread_unless_its_source_is_a_subagent(local_env, tmp_path, limit, expected):
+def test_codex_lists_only_interactive_sessions_by_source(local_env, tmp_path, limit, expected):
     _source_corpus(local_env / ".codex", _work(tmp_path))
     resp = _client().get(f"/api/v1/agent-sessions?tool=codex&limit={limit}", headers=_headers())
     assert [row["id"] for row in resp.json()] == [CX_SHAPES[name] for name in expected]
@@ -816,9 +816,7 @@ def test_codex_lists_a_thread_unless_its_source_is_a_subagent(local_env, tmp_pat
 
 @posix_box
 @pytest.mark.parametrize(("limit", "expected"), _SHAPE_CASES)
-def test_remote_codex_lists_a_thread_unless_its_source_is_a_subagent(
-    remote, tmp_path, limit, expected
-):
+def test_remote_codex_lists_only_interactive_sessions_by_source(remote, tmp_path, limit, expected):
     home = _remote_home(remote) / ".codex"
     _source_corpus(home, _work(tmp_path / "remote-tree"))
     url = f"/api/v1/agent-sessions?tool=codex&box={REMOTE_BOX}&limit={limit}"

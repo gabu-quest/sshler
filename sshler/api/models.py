@@ -18,6 +18,8 @@ class APIBox(BaseModel):
     default_dir: str | None = None
     favorites: list[str] = []
     terminal_theme: str | None = None
+    # Why asyncssh cannot resolve this box's values (the ssh config it refuses).
+    error: str | None = None
 
 
 class APIDirectoryEntry(BaseModel):

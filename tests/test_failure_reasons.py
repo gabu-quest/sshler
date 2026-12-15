@@ -321,7 +321,6 @@ async def test_a_remote_box_that_refuses_a_fresh_connect_is_unreachable(tmp_path
             "tester",
             port=port,
             known_hosts=str(tmp_path / "known_hosts"),
-            allow_alias=False,
         )
 
     (tmp_path / "known_hosts").write_text("", encoding="utf-8")

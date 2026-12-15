@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from fastapi import APIRouter, Depends
 
 from .. import state
-from ..config import AppConfig, Box, StoredBox, rebuild_boxes, save_config
+from ..config import AppConfig, Box, rebuild_boxes, save_config
 from ..ssh_pool import get_pool
 from . import dependencies
 from .box_files import is_local
@@ -40,34 +40,24 @@ if TYPE_CHECKING:  # pragma: no cover - type checking only
 _VALID_THEMES = {"cyberpunk", "default", "solarized", "dracula", "nord", "monokai", "light", "calm"}
 
 
-def _box_to_api(box: StoredBox | Box) -> APIBox:
-    """Convert box dataclass into API schema."""
+def _box_to_api(box: Box) -> APIBox:
+    """Convert box dataclass into API schema.
 
-    if isinstance(box, Box):
-        host = box.display_host or box.connect_host
-        return APIBox(
-            name=box.name,
-            host=host,
-            user=box.user,
-            port=box.port,
-            transport=box.transport,
-            pinned=box.pinned,
-            default_dir=box.default_dir,
-            favorites=box.favorites,
-            terminal_theme=box.terminal_theme,
-        )
+    The user and port are what the box resolves to (``ssh <host>``); a box that cannot
+    be resolved shows its own (boxes.yaml) values, empty when unset, and the error."""
 
-    host = box.host or box.ssh_alias or box.name
+    resolved = box.resolved
     return APIBox(
         name=box.name,
-        host=host,
-        user=box.user or "",
-        port=box.port or 22,
-        transport="ssh",
+        host=box.display_host or box.connect_host,
+        user=resolved.user if resolved else box.user or "",
+        port=resolved.port if resolved else box.port or 0,
+        transport=box.transport,
         pinned=box.pinned,
         default_dir=box.default_dir,
         favorites=box.favorites,
         terminal_theme=box.terminal_theme,
+        error=box.error,
     )
 
 
@@ -158,7 +148,6 @@ def get_router(deps: APIDependencies) -> APIRouter:
             stored_override.port = None
             stored_override.keyfile = None
             stored_override.known_hosts = None
-            stored_override.ssh_alias = None
 
             if not any(
                 [
@@ -167,7 +156,6 @@ def get_router(deps: APIDependencies) -> APIRouter:
                     stored_override.port,
                     stored_override.keyfile,
                     stored_override.known_hosts,
-                    stored_override.ssh_alias,
                     stored_override.default_dir,
                     stored_override.agent,
                 ]

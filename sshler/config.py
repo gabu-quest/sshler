@@ -11,7 +11,8 @@ import yaml
 
 from . import state
 from .config_dir import get_config_dir
-from .ssh_config import HostConfig, load_ssh_config
+from .ssh import Resolved, resolve
+from .ssh_config import load_host_names
 
 
 @dataclass
@@ -36,7 +37,6 @@ class StoredBox:
     favorites: list[str] = field(default_factory=list)
     default_dir: str | None = None
     known_hosts: str | None = None
-    ssh_alias: str | None = None
     pinned: bool = False
     last_accessed: float | None = None
     terminal_theme: str | None = None
@@ -59,20 +59,23 @@ class Box:
     name: str
     connect_host: str
     display_host: str
-    user: str
-    port: int = 22
+    # The user, port and key boxes.yaml sets (passed to connect only when set); the
+    # values a connection uses are asyncssh's, in ``resolved``.
+    user: str | None = None
+    port: int | None = None
     keyfile: str | None = None
     agent: bool = False
     favorites: list[str] = field(default_factory=list)
     default_dir: str | None = None
     known_hosts: str | None = None
     source: str = "custom"
-    ssh_alias: str | None = None
-    resolved_host: str | None = None
     transport: str = "ssh"
     pinned: bool = False
     last_accessed: float | None = None
     terminal_theme: str | None = None
+    # What ``ssh <connect_host>`` resolves to, or why it cannot be resolved.
+    resolved: Resolved | None = None
+    error: str | None = None
 
 
 @dataclass
@@ -169,14 +172,12 @@ def load_config(ssh_config_path: str | None = None) -> AppConfig:
     migrated = state.migrate_legacy_favorites(stored)
     _remove_legacy_seed(stored)
 
-    resolved_path = _resolve_ssh_config_path(ssh_config_path)
+    resolved_path = resolve_ssh_config_path(ssh_config_path)
     local_override = stored.get("local")
     stored_without_local = dict(stored)
     stored_without_local.pop("local", None)
 
-    boxes = _build_boxes(
-        stored_without_local, load_ssh_config(str(resolved_path) if resolved_path else None)
-    )
+    boxes = _build_boxes(stored_without_local, str(resolved_path) if resolved_path else None)
     local_box = _build_local_box()
     if local_override:
         if local_override.host:
@@ -192,8 +193,6 @@ def load_config(ssh_config_path: str | None = None) -> AppConfig:
             local_box.default_dir = local_override.default_dir
         if local_override.known_hosts:
             local_box.known_hosts = local_override.known_hosts
-        if local_override.ssh_alias:
-            local_box.ssh_alias = local_override.ssh_alias
         local_box.agent = bool(local_override.agent)
         local_box.pinned = bool(local_override.pinned)
         if local_override.terminal_theme:
@@ -293,10 +292,10 @@ def rebuild_boxes(application_config: AppConfig, ssh_config_path: str | None = N
     """
 
     state.initialize(get_config_dir())
-    resolved_path = _resolve_ssh_config_path(ssh_config_path or application_config.ssh_config_path)
+    resolved_path = resolve_ssh_config_path(ssh_config_path or application_config.ssh_config_path)
     application_config.ssh_config_path = str(resolved_path) if resolved_path else None
     application_config.boxes = _build_boxes(
-        application_config.stored, load_ssh_config(str(resolved_path) if resolved_path else None)
+        application_config.stored, application_config.ssh_config_path
     )
     _apply_favorites(application_config.boxes)
 
@@ -321,7 +320,6 @@ def _stored_box_from_dict(data: dict[str, Any]) -> StoredBox:
         favorites=list(favorites),
         default_dir=data.get("default_dir"),
         known_hosts=data.get("known_hosts"),
-        ssh_alias=data.get("ssh_alias"),
         pinned=bool(data.get("pinned", False)),
         last_accessed=float(data["last_accessed"])
         if "last_accessed" in data and data["last_accessed"] is not None
@@ -346,8 +344,6 @@ def _stored_box_to_dict(stored: StoredBox) -> dict[str, Any]:
         result["default_dir"] = stored.default_dir
     if stored.known_hosts:
         result["known_hosts"] = stored.known_hosts
-    if stored.ssh_alias:
-        result["ssh_alias"] = stored.ssh_alias
     if stored.pinned:
         result["pinned"] = stored.pinned
     if stored.last_accessed is not None:
@@ -357,18 +353,17 @@ def _stored_box_to_dict(stored: StoredBox) -> dict[str, Any]:
     return result
 
 
-def _build_boxes(stored: dict[str, StoredBox], ssh_hosts: dict[str, HostConfig]) -> list[Box]:
+def _build_boxes(stored: dict[str, StoredBox], ssh_config_path: str | None) -> list[Box]:
     boxes: list[Box] = []
     seen: set[str] = set()
 
-    for name, host_config in ssh_hosts.items():
-        stored_override = stored.get(name)
-        boxes.append(_merge_host(name, host_config, stored_override))
+    for name in load_host_names(ssh_config_path):
+        boxes.append(_merge_host(name, True, stored.get(name), ssh_config_path))
         seen.add(name)
 
     for name, stored_override in stored.items():
         if name not in seen:
-            boxes.append(_merge_host(name, None, stored_override))
+            boxes.append(_merge_host(name, False, stored_override, ssh_config_path))
 
     boxes.sort(key=lambda item: item.name.lower())
     return boxes
@@ -387,78 +382,51 @@ def _build_local_box() -> Box:
         default_dir=home_directory,
         known_hosts=None,
         source="local",
-        ssh_alias=None,
-        resolved_host=None,
         transport="local",
     )
 
 
 def _merge_host(
-    name: str, host_config: HostConfig | None, stored_override: StoredBox | None
+    name: str,
+    in_ssh_config: bool,
+    stored_override: StoredBox | None,
+    ssh_config_path: str | None,
 ) -> Box:
-    if stored_override and stored_override.host:
-        connect_host = stored_override.host
-    elif host_config and host_config.hostname:
-        connect_host = host_config.hostname
-    else:
-        connect_host = name
+    """A box as ``ssh <host>`` sees it: ``host`` is the stored host, else the name, and
+    is what sshler connects to and matches against the ssh config. Only the user, port
+    and key boxes.yaml sets are kept as overrides; asyncssh resolves the rest."""
+    stored = stored_override or StoredBox(name=name)
+    host = stored.host or name
+    resolved: Resolved | None = None
+    error: str | None = None
+    try:
+        resolved = resolve(host, stored.user, stored.port, ssh_config_path)
+    except (ValueError, OSError) as exc:
+        # One box asyncssh cannot resolve shows why; the list keeps every other box.
+        error = str(exc)
 
-    if stored_override and stored_override.host:
-        display_host = stored_override.host
-    else:
-        display_host = name
-
-    if stored_override and stored_override.ssh_alias:
-        ssh_alias = stored_override.ssh_alias
-    else:
-        ssh_alias = name
-
-    resolved_host = host_config.hostname if host_config and host_config.hostname else None
-
-    base_user = stored_override.user if stored_override and stored_override.user else None
-    if base_user is None and host_config and host_config.user:
-        base_user = host_config.user
-    if base_user is None:
-        base_user = _default_user()
-
-    base_port = stored_override.port if stored_override and stored_override.port else None
-    if base_port is None and host_config and host_config.port:
-        base_port = host_config.port
-    if base_port is None:
-        base_port = 22
-
-    base_keyfile = stored_override.keyfile if stored_override and stored_override.keyfile else None
-    if base_keyfile is None and host_config and host_config.identity_files:
-        base_keyfile = host_config.identity_files[0]
-
-    default_dir = stored_override.default_dir if stored_override else None
-    if not default_dir:
-        default_dir = f"/home/{base_user}"
-    known_hosts = stored_override.known_hosts if stored_override else None
-    agent = stored_override.agent if stored_override else False
-    source = "ssh_config" if host_config else "custom"
-    pinned = stored_override.pinned if stored_override else False
-    last_accessed = stored_override.last_accessed if stored_override else None
-    terminal_theme = stored_override.terminal_theme if stored_override else None
+    default_dir = stored.default_dir
+    if not default_dir and resolved is not None:
+        default_dir = f"/home/{resolved.user}"
 
     return Box(
         name=name,
-        connect_host=connect_host,
-        display_host=display_host,
-        user=base_user,
-        port=base_port,
-        keyfile=base_keyfile,
-        agent=agent,
+        connect_host=host,
+        display_host=host,
+        user=stored.user,
+        port=stored.port,
+        keyfile=stored.keyfile,
+        agent=stored.agent,
         favorites=[],
         default_dir=default_dir,
-        known_hosts=known_hosts,
-        source=source,
-        ssh_alias=ssh_alias,
-        resolved_host=resolved_host,
+        known_hosts=stored.known_hosts,
+        source="ssh_config" if in_ssh_config else "custom",
         transport="ssh",
-        pinned=pinned,
-        last_accessed=last_accessed,
-        terminal_theme=terminal_theme,
+        pinned=stored.pinned,
+        last_accessed=stored.last_accessed,
+        terminal_theme=stored.terminal_theme,
+        resolved=resolved,
+        error=error,
     )
 
 
@@ -478,7 +446,7 @@ def _remove_legacy_seed(stored: dict[str, StoredBox]) -> None:
             legacy.favorites.clear()
 
 
-def _resolve_ssh_config_path(explicit: str | None = None) -> Path | None:
+def resolve_ssh_config_path(explicit: str | None = None) -> Path | None:
     if explicit:
         return Path(explicit).expanduser()
     env_override = os.getenv("SSHLER_SSH_CONFIG")

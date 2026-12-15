@@ -364,7 +364,6 @@ async def kind(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[
         port=server.port,
         keyfile=str(server.client_key),
         known_hosts=str(server.known_hosts),
-        allow_alias=False,
     )
     try:
         yield Kind("remote", over(connection), str(folder), str(home), str(home))

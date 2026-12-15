@@ -241,7 +241,6 @@ def test_refresh_box_clears_overrides(tmp_path, monkeypatch):
                         "name": "demo-box",
                         "host": "stale-host",
                         "user": "override",
-                        "ssh_alias": "override-alias",
                     }
                 ]
             },

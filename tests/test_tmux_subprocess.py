@@ -343,11 +343,13 @@ def test_claude_open_returns_while_the_new_server_holds_stdout(
 @pytest.mark.posix_only("#!/bin/sh stand-ins for tmux on PATH, reaped by pid")
 def test_capture_timeout_is_a_504_that_says_it_timed_out(stalled_pid_file: Path) -> None:
     client = _client()
+    url = f"/api/v1/boxes/local/sessions/{SESSION}/capture"
+    # The app's first request also creates the state database, whose commits can take
+    # seconds on a busy disk; the clock runs on the second, which only runs tmux.
+    assert client.get(url, headers={"X-SSHLER-TOKEN": TOKEN}).status_code == 504
 
     started = time.monotonic()
-    response = client.get(
-        f"/api/v1/boxes/local/sessions/{SESSION}/capture", headers={"X-SSHLER-TOKEN": TOKEN}
-    )
+    response = client.get(url, headers={"X-SSHLER-TOKEN": TOKEN})
 
     assert response.status_code == 504
     assert response.json()["detail"] == "tmux capture-pane timed out after 0.5 s"

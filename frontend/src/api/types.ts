@@ -36,6 +36,8 @@ export interface ApiBox {
   default_dir?: string | null;
   favorites: string[];
   terminal_theme?: string | null;
+  /** Why the box's ssh config values could not be resolved, when they could not. */
+  error?: string | null;
 }
 
 export interface DirectoryEntry {
