@@ -24,7 +24,7 @@ if argv is not None:
         code = stop.code
 names = ["sshler.cli.server", "sshler.cli.password", "sshler.webapp", "sshler.state",
          "sshler.config", "sshler.auth", "uvicorn", "fastapi", "starlette", "asyncssh",
-         "sqler", "pydantic"]
+         "sqler", "pydantic", "cryptography"]
 print(json.dumps([code, sorted(n for n in names if n in sys.modules)]))
 """
 
